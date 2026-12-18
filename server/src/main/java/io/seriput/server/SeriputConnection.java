@@ -73,7 +73,7 @@ final class SeriputConnection {
   void read() {
     try {
       if (this.connection.read(this.readBuffer) == -1) {
-        this.state = State.CLOSING;
+        close();
         return;
       }
 
@@ -94,7 +94,7 @@ final class SeriputConnection {
       this.readBuffer.compact();
     } catch (IOException | RuntimeException exception) {
       LOGGER.error("Exception occurred while reading from a connection!", exception);
-      this.state = State.CLOSING;
+      close();
     }
   }
 
@@ -162,12 +162,11 @@ final class SeriputConnection {
     } else {
       LOGGER.error("Exception occurred while writing to connection!", exception);
     }
-    this.state = State.CLOSING;
+    close();
   }
 
   enum State {
     OPEN,
-    CLOSING,
     CLOSED,
   }
 }

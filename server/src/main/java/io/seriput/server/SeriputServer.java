@@ -13,6 +13,7 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Manages the server lifecycle and accepts incoming connections.
@@ -138,6 +139,7 @@ public final class SeriputServer implements AutoCloseable {
   private void select() throws IOException { // NOSONAR
     this.selector.select(
         key -> {
+          var connection = key.attachment() instanceof SeriputConnection client ? client : null;
           try {
             if (!key.isValid()) {
               return;
@@ -146,23 +148,22 @@ public final class SeriputServer implements AutoCloseable {
               accept(key);
             }
             // Reads and writes below are performed only in single reactor setup.
-            if (!(key.attachment() instanceof SeriputConnection connection)) {
+            if (connection == null) {
               return;
             }
             if (key.isReadable()) {
               connection.read();
             }
-            if (key.isWritable()) {
+            if (key.isValid() && key.isWritable()) {
               connection.write();
-            }
-            if (connection.state() == SeriputConnection.State.CLOSING) {
-              closeConnection(connection);
             }
           } catch (Exception e) {
             logger.error("Exception occurred when processing key: {}", e.getMessage(), e);
-            if (key.attachment() instanceof SeriputConnection connection) {
-              closeConnection(connection);
+            if (connection != null) {
+              connection.close();
             }
+          } finally {
+            maybeRemoveClientConnection(connection);
           }
         });
   }
@@ -193,16 +194,10 @@ public final class SeriputServer implements AutoCloseable {
     }
   }
 
-  // Closes server thread owned connections.
-  // I/O worker owned connections are closed by the I/O workers themselves.
-  private void closeConnections() {
-    this.selector.keys().stream()
-        .filter(key -> key.attachment() instanceof SeriputConnection)
-        .forEach(key -> closeConnection(((SeriputConnection) key.attachment())));
-  }
-
-  private void closeConnection(SeriputConnection connection) {
-    connection.close();
+  private void maybeRemoveClientConnection(@Nullable SeriputConnection connection) {
+    if (connection == null || connection.state() != SeriputConnection.State.CLOSED) {
+      return;
+    }
     var clientConnections = this.connections.get(connection.client());
     if (clientConnections == null) {
       return;
@@ -211,6 +206,15 @@ public final class SeriputServer implements AutoCloseable {
     if (clientConnections.isEmpty()) {
       this.connections.remove(connection.client());
     }
+  }
+
+  // Closes server thread owned connections.
+  // I/O worker owned connections are closed by the I/O workers themselves.
+  private void closeConnections() {
+    for (var clientConnections : this.connections.values()) {
+      clientConnections.forEach(c -> c.close());
+    }
+    this.connections.clear();
   }
 
   private void closeResources() {

@@ -308,7 +308,7 @@ final class SeriputServerTest {
   @Nested
   final class ConnectionLifecycle {
     @Test
-    void should_Close_Connection_When_ConnectionState_Is_CLOSING() throws IOException {
+    void should_RemoveClosedConnection_When_ClientDisconnects() throws IOException {
       // given
       underTest.start();
       var client = SeriputClient.of("localhost", SERVER_PORT);

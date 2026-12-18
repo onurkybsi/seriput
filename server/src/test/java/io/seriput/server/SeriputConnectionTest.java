@@ -127,16 +127,25 @@ final class SeriputConnectionTest {
     }
 
     @Test
-    void should_SetClosing_When_ClientClosesConnection() throws IOException {
+    void should_CloseAndReleaseQueuedResponse_When_ClientClosesConnection(
+        @Mock PooledByteBufferAllocator allocator, @Mock RequestHandler requestHandler)
+        throws IOException {
       // given
-      var underTest = createConnection(serverConnection, mock(RequestHandler.class));
+      var underTest =
+          new SeriputConnection(allocator, CLIENT, serverConnection, requestHandler, selectionKey);
+      var response = ByteBuffer.allocate(1);
+      underTest.outbound().add(response);
       clientConnection.close();
 
       // when
       readWhenReady(underTest);
 
       // then
-      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSED);
+      assertThat(selectionKey.isValid()).isFalse();
+      assertThat(serverConnection.isOpen()).isFalse();
+      assertThat(underTest.outbound()).isEmpty();
+      verify(allocator).release(same(response));
     }
 
     @Test
@@ -202,7 +211,7 @@ final class SeriputConnectionTest {
     }
 
     @Test
-    void should_SetClosing_When_ExceptionIsThrown(@Mock RequestHandler requestHandler)
+    void should_Close_When_ExceptionIsThrown(@Mock RequestHandler requestHandler)
         throws IOException {
       // given
       var underTest = createConnection(serverConnection, requestHandler);
@@ -214,28 +223,27 @@ final class SeriputConnectionTest {
       readWhenReady(underTest);
 
       // then
-      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSED);
     }
 
     @Test
-    void
-        should_SetClosingAndReleaseAllocatedResponseBuffer_When_ExceptionIsThrownAfterResponseWrite(
-            @Mock PooledByteBufferAllocator allocator, @Mock RequestHandler requestHandler)
-            throws IOException {
+    void should_Close_When_ReleasingWrittenResponseFails(
+        @Mock PooledByteBufferAllocator allocator, @Mock RequestHandler requestHandler)
+        throws IOException {
       // given
-      when(requestHandler.handle(any(), anyInt(), anyInt()))
-          .thenReturn(ByteBuffer.allocate(1)); // 1 MB
+      var response = ByteBuffer.allocate(1);
+      when(requestHandler.handle(any(), anyInt(), anyInt())).thenReturn(response);
       doThrow(new RuntimeException("Test exception")).when(allocator).release(any());
       clientConnection.write(ByteBuffer.wrap(testGetRequestPayload));
       var underTest =
           new SeriputConnection(allocator, CLIENT, serverConnection, requestHandler, selectionKey);
-      readWhenReady(underTest);
 
       // when
-      underTest.write();
+      readWhenReady(underTest);
 
       // then
-      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSED);
+      verify(allocator).release(same(response));
     }
   }
 
@@ -314,7 +322,7 @@ final class SeriputConnectionTest {
     }
 
     @Test
-    void should_SetClosing_When_ConnectionIsClosed() throws IOException {
+    void should_Close_When_ConnectionIsClosed() throws IOException {
       // given
       underTest.outbound().add(ByteBuffer.allocate(1));
       serverConnection.close();
@@ -323,11 +331,11 @@ final class SeriputConnectionTest {
       underTest.write();
 
       // then
-      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSED);
     }
 
     @Test
-    void should_SetClosing_When_RuntimeExceptionIsThrown() {
+    void should_Close_When_RuntimeExceptionIsThrown() {
       // given
       var response = ByteBuffer.allocate(1);
       underTest.outbound().add(response);
@@ -338,7 +346,7 @@ final class SeriputConnectionTest {
 
       // then
       verify(allocator).release(same(response));
-      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSED);
     }
   }
 

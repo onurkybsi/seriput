@@ -232,7 +232,6 @@ final class SeriputIoWorkerTest {
       when(key.isReadable()).thenReturn(false);
       when(key.isValid()).thenReturn(true);
       when(key.isWritable()).thenReturn(true);
-      when(connection.state()).thenReturn(SeriputConnection.State.OPEN);
 
       // when
       underTest.processKey(key);
@@ -261,7 +260,7 @@ final class SeriputIoWorkerTest {
     }
 
     @Test
-    void should_CloseRegisteredConnection_When_ConnectionIsSetToBeClosed() throws IOException {
+    void should_CloseRegisteredConnection_When_ClientDisconnects() throws IOException {
       // given
       underTest = createWorker(requestHandler());
       openConnection(true);
@@ -269,7 +268,7 @@ final class SeriputIoWorkerTest {
       underTest.register(serverConnection);
 
       // when
-      clientConnection.close(); // -> CLOSING
+      clientConnection.close();
 
       // then
       await()

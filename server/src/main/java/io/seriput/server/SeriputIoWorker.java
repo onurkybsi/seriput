@@ -147,10 +147,6 @@ final class SeriputIoWorker implements AutoCloseable {
       LOGGER.error("Exception occurred while processing a client request!", e);
       connection.close();
     }
-    // connection.read() or connection.write() could initiate closure.
-    if (SeriputConnection.State.CLOSING.equals(connection.state())) {
-      connection.close();
-    }
   }
 
   private void closeAll() {
