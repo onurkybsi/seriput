@@ -11,12 +11,10 @@ public enum ValueType {
   }
 
   public static ValueType fromByte(byte typeId) {
-    for (ValueType valueType : values()) {
-      if (valueType.typeId == typeId) {
-        return valueType;
-      }
-    }
-    return null;
+    return switch (typeId) {
+      case 0x01 -> JSON_UTF8;
+      default -> null;
+    };
   }
 
   public byte typeId() {

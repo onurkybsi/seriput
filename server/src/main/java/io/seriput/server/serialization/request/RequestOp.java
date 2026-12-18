@@ -1,7 +1,7 @@
 package io.seriput.server.serialization.request;
 
 /** Represents the operation requested by the client. */
-enum RequestOp {
+public enum RequestOp {
   GET(0x01),
   PUT(0x02),
   DELETE(0x03);
@@ -13,12 +13,12 @@ enum RequestOp {
   }
 
   static RequestOp fromByte(byte op) {
-    for (RequestOp requestOp : values()) {
-      if (requestOp.op == op) {
-        return requestOp;
-      }
-    }
-    return null;
+    return switch (op) {
+      case 0x01 -> GET;
+      case 0x02 -> PUT;
+      case 0x03 -> DELETE;
+      default -> null;
+    };
   }
 
   byte op() {

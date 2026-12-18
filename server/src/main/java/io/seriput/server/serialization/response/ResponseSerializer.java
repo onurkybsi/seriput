@@ -4,7 +4,6 @@ import static io.seriput.common.serialization.response.ResponseStatus.*;
 import static io.seriput.common.serialization.response.ResponseValueType.VOID;
 
 import io.seriput.common.ByteBufferAllocator;
-import io.seriput.common.serialization.response.ResponseValueType;
 import io.seriput.server.core.Value;
 import java.nio.ByteBuffer;
 
@@ -35,7 +34,7 @@ public final class ResponseSerializer {
   public ByteBuffer ok(Value value) {
     ByteBuffer buffer = allocator.allocate(VALUE_OFFSET + value.bytes().length);
     buffer.put(OK.status());
-    buffer.put(ResponseValueType.fromByte(value.type().typeId()).typeId());
+    buffer.put(value.type().typeId());
     buffer.putInt(value.bytes().length);
     buffer.put(value.bytes());
     buffer.flip();

@@ -4,44 +4,33 @@ title Seriput server connection lifecycle
 hide empty description
 skinparam shadowing false
 
+state "Accepted channel" as Accepted
+state "Queued for I/O worker" as Queued
 state "OPEN" as Open
 state "CLOSING" as Closing
 state "CLOSED" as Closed
 
-[*] --> Open : SeriputConnection constructed\nThread: server
+[*] --> Accepted : Server accepts socket
+Accepted --> Open : Server registers channel\n(single reactor)
+Accepted --> Queued : Server assigns worker in round-robin order\n(multi-reactor)
+Accepted --> [*] : Setup, registration or handoff fails\nServer closes channel
+Queued --> Open : Worker registers channel
+Queued --> [*] : Registration fails or worker stops\nWorker closes channel
 
-Open --> Closing : Peer closes connection (read returns -1)\nThread: server
-Open --> Closing : Read fails with IOException\nThread: server
-Open --> Closing : Write fails with IOException\nThread: server
-Open --> Closing : Server shutdown begins\nThread: server
-
-Closing --> Closed : Selection key cancelled, worker interrupted,\nchannel closed, and cleanup completed\nThread: server
+Open --> Closing : Peer disconnects or I/O fails
+Open --> Closed : Owner shuts down or key processing throws
+Closing --> Closed : Owner closes connection after processing key
 
 Closed --> [*]
 
-note right of Open
-  The per-connection virtual worker thread:
-  * handles requests
-  * queues responses
-  * requests OP_WRITE through the pending queue
-  * observes the connection state
-
-  It does not apply a lifecycle state transition.
-end note
-
-note right of Closing
-  During normal event-loop operation, maybeClose()
-  performs cleanup after read() or write() changes
-  the state to CLOSING.
-
-  During server shutdown, closeConnections()
-  applies both OPEN -> CLOSING and
-  CLOSING -> CLOSED.
+note right of Closed
+  The owner cancels the selection key,
+  closes the channel and releases queued buffers.
 end note
 
 legend bottom
-  All lifecycle transitions are currently applied by the
-  Seriput server thread named "server".
+  The thread that registers the channel owns the connection.
+  It handles reads, requests, writes and cleanup.
 endlegend
 
 @enduml

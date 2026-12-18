@@ -2,15 +2,17 @@ package io.seriput.server;
 
 import java.nio.ByteBuffer;
 
-@FunctionalInterface
 public interface RequestHandler {
   /**
-   * Handles the given request payload and returns the response payload.
+   * Handles the request frame at the given position in a shared buffer.
    *
-   * @param requestPayload request payload sent by the Seriput client
+   * @param requestBuffer buffer containing the request frame
+   * @param frameOffset offset of the request frame in {@code requestBuffer}
+   * @param frameSize size of the request frame
    * @return server response
-   * @implNote Note that, this method must not throw any exception! It should handle if there was an
-   *     exception and return {@code INTERNAL_ERROR} response!
+   * @implSpec Implementations must treat the entire {@code requestBuffer} as read-only, including
+   *     bytes outside the request frame. They must handle exceptions internally and return an
+   *     {@code INTERNAL_ERROR} response if an exception occurs.
    */
-  ByteBuffer handle(byte[] requestPayload);
+  ByteBuffer handle(byte[] requestBuffer, int frameOffset, int frameSize);
 }

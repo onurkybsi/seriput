@@ -1,13 +1,20 @@
 package io.seriput.server;
 
+import static io.seriput.server.serialization.request.RequestDeserializer.headerSize;
+import static io.seriput.server.serialization.request.RequestDeserializer.keyLength;
+import static io.seriput.server.serialization.request.RequestDeserializer.keyType;
+import static io.seriput.server.serialization.request.RequestDeserializer.operation;
+import static io.seriput.server.serialization.request.RequestDeserializer.valueLength;
+import static io.seriput.server.serialization.request.RequestDeserializer.valueType;
+
 import io.seriput.server.core.Cache;
-import io.seriput.server.serialization.request.DeleteRequest;
-import io.seriput.server.serialization.request.GetRequest;
-import io.seriput.server.serialization.request.PutRequest;
-import io.seriput.server.serialization.request.RequestDeserializer;
+import io.seriput.server.core.Key;
+import io.seriput.server.core.Value;
+import io.seriput.server.serialization.request.RequestOp;
 import io.seriput.server.serialization.response.ResponseSerializer;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 final class RequestHandlerImpl implements RequestHandler {
@@ -21,21 +28,31 @@ final class RequestHandlerImpl implements RequestHandler {
   }
 
   @Override
-  public ByteBuffer handle(byte[] requestPayload) {
-    var deserialized = RequestDeserializer.deserialize(requestPayload);
-    this.interceptors.forEach(i -> i.before(requestPayload));
+  public ByteBuffer handle(byte[] requestBuffer, int frameOffset, int frameSize) {
+    this.interceptors.forEach(i -> i.before(requestBuffer, frameOffset, frameSize));
+    RequestOp operation = operation(requestBuffer, frameOffset);
+    int keyLength = keyLength(requestBuffer, frameOffset);
     var response =
-        switch (deserialized) {
-          case GetRequest getRequest -> get(getRequest);
-          case PutRequest putRequest -> put(putRequest);
-          case DeleteRequest deleteRequest -> delete(deleteRequest);
+        switch (operation) {
+          case GET -> get(requestBuffer, frameOffset, keyLength);
+          case PUT -> {
+            int valueLength = valueLength(requestBuffer, frameOffset);
+            yield put(requestBuffer, frameOffset, keyLength, valueLength);
+          }
+          case DELETE -> delete(requestBuffer, frameOffset, keyLength);
         };
-    this.interceptors.forEach(i -> i.after(requestPayload, response));
+    this.interceptors.forEach(
+        i -> i.after(requestBuffer, frameOffset, frameSize, response.asReadOnlyBuffer()));
     return response;
   }
 
-  private ByteBuffer get(GetRequest request) {
-    var value = cache.get(request.key());
+  private ByteBuffer get(byte[] requestBuffer, int frameOffset, int keyLength) {
+    var value =
+        cache.get(
+            keyType(requestBuffer, frameOffset),
+            requestBuffer,
+            frameOffset + headerSize(),
+            keyLength);
     if (value == null) {
       return responseSerializer.notFound();
     } else {
@@ -43,13 +60,24 @@ final class RequestHandlerImpl implements RequestHandler {
     }
   }
 
-  private ByteBuffer put(PutRequest request) {
-    cache.put(request.key(), request.value());
+  private ByteBuffer put(byte[] requestBuffer, int frameOffset, int keyLength, int valueLength) {
+    int keyOffset = frameOffset + headerSize();
+    int valueOffset = keyOffset + keyLength;
+    byte[] keyBytes = Arrays.copyOfRange(requestBuffer, keyOffset, valueOffset);
+    byte[] valueBytes = Arrays.copyOfRange(requestBuffer, valueOffset, valueOffset + valueLength);
+    var key = new Key(keyType(requestBuffer, frameOffset), keyBytes);
+    var value = new Value(valueType(requestBuffer, frameOffset), valueBytes);
+    cache.put(key, value);
     return responseSerializer.ok();
   }
 
-  private ByteBuffer delete(DeleteRequest request) {
-    var value = cache.delete(request.key());
+  private ByteBuffer delete(byte[] requestBuffer, int frameOffset, int keyLength) {
+    var value =
+        cache.delete(
+            keyType(requestBuffer, frameOffset),
+            requestBuffer,
+            frameOffset + headerSize(),
+            keyLength);
     if (value == null) {
       return responseSerializer.notFound();
     } else {

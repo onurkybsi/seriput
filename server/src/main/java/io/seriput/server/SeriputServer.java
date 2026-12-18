@@ -1,7 +1,6 @@
 package io.seriput.server;
 
 import io.seriput.common.PooledByteBufferAllocator;
-import io.seriput.server.serialization.response.ResponseSerializer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.StandardSocketOptions;
@@ -11,52 +10,66 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-/** Seriput server that manages the Seriput connections and the event loop. */
+/**
+ * Manages the server lifecycle and accepts incoming connections.
+ *
+ * <p>In single-reactor mode, the server thread also manages client connections and performs I/O. In
+ * multi-reactor mode, it delegates connection management and I/O to dedicated I/O workers.
+ */
 public final class SeriputServer implements AutoCloseable {
-  private static final Logger logger = LogManager.getLogger(SeriputServer.class);
-
   // region Fields
+  private static final Logger logger = LogManager.getLogger(SeriputServer.class);
   private final PooledByteBufferAllocator allocator;
   private final ServerSocketChannel channel;
   private final HashMap<SeriputClient, Collection<SeriputConnection>> connections = new HashMap<>();
+  private final List<SeriputIoWorker> ioWorkers;
+  private final boolean multiReactorIo;
   private final int port;
   private final RequestHandler requestHandler;
   private final Selector selector;
-  private final Thread serverThread = new Thread(this::startEventLoop, "server");
+  private final Thread serverThread =
+      Thread.ofPlatform().daemon(true).name("server").unstarted(this::startEventLoop);
   private final AtomicReference<State> state = new AtomicReference<>(State.READY);
-  private final Queue<SeriputConnection> writePendingConnections = new ConcurrentLinkedQueue<>();
+  private int nextIoWorker;
 
   // endregion
 
-  public SeriputServer(int port) throws IOException {
-    this.allocator = new PooledByteBufferAllocator();
-    this.channel = ServerSocketChannel.open();
-    this.port = port;
-    this.requestHandler =
-        new RequestHandlerImpl(new ResponseSerializer(this.allocator), Collections.emptyList());
-    this.selector = Selector.open();
-  }
-
-  SeriputServer(int port, RequestHandler requestHandler) throws IOException {
-    this.allocator = new PooledByteBufferAllocator();
-    this.channel = ServerSocketChannel.open();
+  SeriputServer(
+      PooledByteBufferAllocator allocator,
+      ServerSocketChannel channel,
+      List<SeriputIoWorker> ioWorkers,
+      int port,
+      RequestHandler requestHandler,
+      Selector selector) {
+    this.allocator = allocator;
+    this.channel = channel;
+    this.ioWorkers = ioWorkers;
+    this.multiReactorIo = !ioWorkers.isEmpty();
     this.port = port;
     this.requestHandler = requestHandler;
-    this.selector = Selector.open();
+    this.selector = selector;
+  }
+
+  public static SeriputServerBuilder builder(int port) {
+    return new SeriputServerBuilder(port);
   }
 
   @Override
   public void close() throws Exception {
+    if (this.state.compareAndSet(State.READY, State.CLOSED)) {
+      closeResources(); // No connections to close, just close the resources.
+      return;
+    }
     if (!this.state.compareAndSet(State.RUNNING, State.CLOSING)) {
       return;
     }
     this.selector.wakeup();
-    if (!this.serverThread.join(Duration.ofSeconds(5))) { // Wait for connections to be closed...
+    if (!this.serverThread.join(
+        Duration.ofSeconds(5))) { // Wait for connections and resources to be closed...
       logger.warn("Server thread could not be terminated in 5 seconds!");
     }
   }
@@ -64,7 +77,7 @@ public final class SeriputServer implements AutoCloseable {
   /**
    * Starts the event loop if it's ready to start.
    *
-   * @throws IOException if {@code this} server's state is other than {@code READY}
+   * @throws IllegalStateException if server state is other than {@code READY}
    */
   public void start() throws IOException {
     if (!this.state.compareAndSet(State.READY, State.RUNNING)) {
@@ -72,13 +85,13 @@ public final class SeriputServer implements AutoCloseable {
     }
     this.channel.configureBlocking(false);
     this.channel.register(this.selector, SelectionKey.OP_ACCEPT);
-    this.channel.socket().bind(new InetSocketAddress(port));
-    this.serverThread.setDaemon(false);
+    this.channel.bind(new InetSocketAddress(port));
+    this.ioWorkers.forEach(w -> w.start());
     this.serverThread.start();
   }
 
   /**
-   * Blocks the current thread until {@code this} server gets closed.
+   * Blocks the current thread until the server gets closed.
    *
    * @throws InterruptedException if the current thread is interrupted
    */
@@ -86,18 +99,15 @@ public final class SeriputServer implements AutoCloseable {
     this.serverThread.join();
   }
 
-  // region Getter & setters
-  // Visible for testing
+  // region Getter & setters, all visible for testing
   Map<SeriputClient, Collection<SeriputConnection>> connections() {
     return this.connections;
   }
 
-  // Visible for testing
   Selector selector() {
     return this.selector;
   }
 
-  // Visible for testing
   Thread serverThread() {
     return this.serverThread;
   }
@@ -113,8 +123,6 @@ public final class SeriputServer implements AutoCloseable {
     while (State.RUNNING.equals(this.state.get())) {
       try {
         select();
-        drainPendingWriteInterests();
-        maybeClose();
       } catch (IOException e) {
         logger.error("Exception occurred when selecting keys!", e);
       }
@@ -122,18 +130,12 @@ public final class SeriputServer implements AutoCloseable {
 
     logger.info("Event loop is being stopped...");
     closeConnections();
-    try {
-      this.channel.close();
-      this.selector.close();
-    } catch (IOException e) {
-      logger.warn("Exception occurred during stopping the event loop!", e);
-    } finally {
-      this.state.compareAndSet(State.CLOSING, State.CLOSED);
-      logger.info("Event loop stopped!");
-    }
+    closeResources();
+    this.state.compareAndSet(State.CLOSING, State.CLOSED);
+    logger.info("Event loop stopped!");
   }
 
-  private void select() throws IOException {
+  private void select() throws IOException { // NOSONAR
     this.selector.select(
         key -> {
           try {
@@ -143,14 +145,24 @@ public final class SeriputServer implements AutoCloseable {
             if (key.isAcceptable()) {
               accept(key);
             }
-            if (key.isReadable() && key.attachment() instanceof SeriputConnection) {
-              ((SeriputConnection) key.attachment()).read();
+            // Reads and writes below are performed only in single reactor setup.
+            if (!(key.attachment() instanceof SeriputConnection connection)) {
+              return;
             }
-            if (key.isWritable() && key.attachment() instanceof SeriputConnection) {
-              ((SeriputConnection) key.attachment()).write();
+            if (key.isReadable()) {
+              connection.read();
+            }
+            if (key.isWritable()) {
+              connection.write();
+            }
+            if (connection.state() == SeriputConnection.State.CLOSING) {
+              closeConnection(connection);
             }
           } catch (Exception e) {
             logger.error("Exception occurred when processing key: {}", e.getMessage(), e);
+            if (key.attachment() instanceof SeriputConnection connection) {
+              closeConnection(connection);
+            }
           }
         });
   }
@@ -163,85 +175,55 @@ public final class SeriputServer implements AutoCloseable {
     }
 
     var client = SeriputClient.from(connection);
-    var clientConnections = this.connections.getOrDefault(client, new HashSet<>());
-    connection.configureBlocking(false);
-    connection.setOption(StandardSocketOptions.TCP_NODELAY, true);
-    var connectionKey = connection.register(this.selector, SelectionKey.OP_READ);
-    var seriputConnection =
-        new SeriputConnection(
-            this.allocator,
-            client,
-            clientConnections.size(),
-            connection,
-            requestHandler,
-            connectionKey,
-            this.writePendingConnections);
-    connectionKey.attach(seriputConnection);
-    clientConnections.add(seriputConnection);
-    this.connections.put(client, clientConnections);
-    logger.info("Connection accepted: {}", client);
-  }
-
-  private void maybeClose() throws IOException {
-    for (SelectionKey key : this.selector.keys()) {
-      if (!key.isValid()) continue;
-      if (!(key.attachment() instanceof SeriputConnection seriputConnection)) continue;
-      if (SeriputConnection.State.CLOSING.equals(seriputConnection.state())) {
-        try {
-          key.cancel();
-          seriputConnection.workerThread().interrupt();
-          seriputConnection.connection().close();
-        } catch (IOException e) {
-          logger.error(
-              "Exception occurred during closing the connection {}!",
-              seriputConnection.connection(),
-              e);
-        } finally {
-          seriputConnection.state(SeriputConnection.State.CLOSED);
-          this.connections.get(seriputConnection.client()).remove(seriputConnection);
-          if (this.connections.get(seriputConnection.client()).isEmpty()) {
-            this.connections.remove(seriputConnection.client());
-          }
-        }
-      }
+    if (this.multiReactorIo) { // Assign to an I/O worker for read & write.
+      connection.configureBlocking(false);
+      connection.setOption(StandardSocketOptions.TCP_NODELAY, true);
+      this.ioWorkers.get(this.nextIoWorker).register(connection);
+      this.nextIoWorker = (this.nextIoWorker + 1) % this.ioWorkers.size();
+      logger.info("Connection assigned to I/O worker: {}", client);
+    } else { // The read & write will be performed by server thread directly.
+      connection.configureBlocking(false);
+      connection.setOption(StandardSocketOptions.TCP_NODELAY, true);
+      var connectionKey = connection.register(this.selector, SelectionKey.OP_READ);
+      var seriputConnection =
+          new SeriputConnection(this.allocator, client, connection, requestHandler, connectionKey);
+      connectionKey.attach(seriputConnection);
+      this.connections.computeIfAbsent(client, _ -> new HashSet<>()).add(seriputConnection);
+      logger.info("Connection accepted: {}", client);
     }
   }
 
-  private void drainPendingWriteInterests() {
-    SeriputConnection conn;
-    while ((conn = this.writePendingConnections.poll()) != null) {
-      conn.clearEnqueued();
-      SelectionKey key = conn.selectionKey();
-      if (key != null && key.isValid()) {
-        key.interestOps(key.interestOps() | SelectionKey.OP_WRITE);
-      }
-    }
-  }
-
+  // Closes server thread owned connections.
+  // I/O worker owned connections are closed by the I/O workers themselves.
   private void closeConnections() {
-    for (SelectionKey key : this.selector.keys()) {
-      if (!key.isValid()) continue;
-      if (!(key.attachment() instanceof SeriputConnection seriputConnection)) continue;
-      try {
-        seriputConnection.state(SeriputConnection.State.CLOSING);
-        key.cancel();
-        seriputConnection.workerThread().interrupt();
-        // Wait for the worker thread to finish, should it?
-        seriputConnection.workerThread().join(Duration.ofSeconds(1));
-        seriputConnection.connection().close();
-      } catch (InterruptedException | IOException e) {
-        logger.warn(
-            "Exception occurred during closing the connection {}!",
-            seriputConnection.connection(),
-            e);
-      } finally {
-        seriputConnection.state(SeriputConnection.State.CLOSED);
-        this.connections.get(seriputConnection.client()).remove(seriputConnection);
-        logger.debug("{} connection closed.", seriputConnection.connection());
-        if (this.connections.get(seriputConnection.client()).isEmpty()) {
-          this.connections.remove(seriputConnection.client());
-        }
-      }
+    this.selector.keys().stream()
+        .filter(key -> key.attachment() instanceof SeriputConnection)
+        .forEach(key -> closeConnection(((SeriputConnection) key.attachment())));
+  }
+
+  private void closeConnection(SeriputConnection connection) {
+    connection.close();
+    var clientConnections = this.connections.get(connection.client());
+    if (clientConnections == null) {
+      return;
+    }
+    clientConnections.remove(connection);
+    if (clientConnections.isEmpty()) {
+      this.connections.remove(connection.client());
+    }
+  }
+
+  private void closeResources() {
+    this.ioWorkers.forEach(w -> w.close());
+    try {
+      this.channel.close();
+    } catch (IOException exception) {
+      logger.warn("Exception occurred while closing the server channel!", exception);
+    }
+    try {
+      this.selector.close();
+    } catch (IOException exception) {
+      logger.warn("Exception occurred while closing the server selector!", exception);
     }
   }
 

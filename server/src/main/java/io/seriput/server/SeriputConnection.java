@@ -1,241 +1,173 @@
 package io.seriput.server;
 
-import static io.seriput.server.serialization.request.RequestDeserializer.bodySize;
+import static io.seriput.server.serialization.request.RequestDeserializer.frameSize;
 import static io.seriput.server.serialization.request.RequestDeserializer.headerSize;
 
 import io.seriput.common.PooledByteBufferAllocator;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.ByteChannel;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.SelectionKey;
+import java.nio.channels.SocketChannel;
+import java.util.ArrayDeque;
 import java.util.Queue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * Manages a single Seriput connection lifecycle.
+ * Manages a single connection on its owning selector thread.
  *
- * <p>Note that this class is NOT thread-safe, and it is designed to be used within the event loop.
+ * <p>Each connection is owned exclusively by either the server thread or one I/O worker thread. All
+ * connection operations and lifecycle transitions are performed by that owner, so instances are not
+ * thread-safe and do not need to be. A connection must not be accessed concurrently or transferred
+ * between owner threads.
  */
 final class SeriputConnection {
-  private static final Logger logger = LogManager.getLogger(SeriputConnection.class.getName());
+  private static final Logger LOGGER = LogManager.getLogger(SeriputConnection.class.getName());
 
-  // region Fields
   private final PooledByteBufferAllocator allocator;
   private final SeriputClient client;
-  private final int clientConnectionIx;
-  private final ByteChannel connection;
-  private final Queue<byte[]> frameBufferPool = new ConcurrentLinkedQueue<>();
-  private final BlockingQueue<byte[]> inboundQueue = new LinkedBlockingQueue<>();
-  private final AtomicBoolean isEnqueued = new AtomicBoolean(false);
-  private final Queue<ByteBuffer> outboundQueue = new ConcurrentLinkedQueue<>();
-  // TODO: 8KB buffer, make configurable
+  private final SocketChannel connection;
+  private final Queue<ByteBuffer> outbound = new ArrayDeque<>();
+  // TODO: Make the 8 KB capacity configurable.
   private final ByteBuffer readBuffer = ByteBuffer.allocate(8192);
   private final RequestHandler requestHandler;
   private final SelectionKey selectionKey;
-  private final AtomicReference<State> state = new AtomicReference<>(State.OPEN);
-  private final Queue<SeriputConnection> writePendingConnections; // From SeriputServer
-  private final Thread workerThread;
-
-  // endregion
+  private volatile State state = State.OPEN;
 
   SeriputConnection(
       PooledByteBufferAllocator allocator,
       SeriputClient client,
-      int clientConnectionIx,
-      ByteChannel connection,
+      SocketChannel connection,
       RequestHandler requestHandler,
-      SelectionKey selectionKey,
-      Queue<SeriputConnection> writePendingConnections) {
+      SelectionKey selectionKey) {
     this.allocator = allocator;
     this.client = client;
-    this.clientConnectionIx = clientConnectionIx;
     this.connection = connection;
     this.requestHandler = requestHandler;
     this.selectionKey = selectionKey;
-    this.writePendingConnections = writePendingConnections;
-    this.workerThread = this.startWorkerThread();
   }
 
-  // region Getter & setters
+  // region Getter and setters
   SeriputClient client() {
     return this.client;
   }
 
-  ByteChannel connection() {
+  // Visible for testing.
+  SocketChannel connection() {
     return this.connection;
   }
 
-  void clearEnqueued() {
-    this.isEnqueued.set(false);
-  }
-
-  boolean isEnqueued() {
-    return this.isEnqueued.get();
-  }
-
-  SelectionKey selectionKey() {
-    return this.selectionKey;
+  // Visible for testing.
+  Queue<ByteBuffer> outbound() {
+    return this.outbound;
   }
 
   State state() {
-    return this.state.get();
-  }
-
-  void state(State state) {
-    this.state.set(state);
-  }
-
-  Thread workerThread() {
-    return this.workerThread;
+    return this.state;
   }
 
   // endregion
 
-  /** Reads as much as data available from the connection open with the client. */
+  /** Reads and processes every complete request currently available from the connection. */
   void read() {
-    if (!doRead()) return;
-    maybeDispatch();
-    // TODO: Add readBuffer capacity check!
-  }
-
-  /** Writes the pending responses to the connection open with the client. */
-  void write() {
     try {
-      ByteBuffer response;
-      while ((response = this.outboundQueue.peek()) != null) {
-        this.connection.write(response);
-        if (response.hasRemaining()) {
-          // OS send buffer is full, stop writing but keep OP_WRITE enabled
-          return;
-        }
-        this.outboundQueue.remove();
-        this.allocator.release(response);
+      if (this.connection.read(this.readBuffer) == -1) {
+        this.state = State.CLOSING;
+        return;
       }
 
-      // No more buffers left to write: clear OP_WRITE directly and allow re-enqueuing
-      if (this.selectionKey.isValid()) {
-        this.selectionKey.interestOps(this.selectionKey.interestOps() & ~SelectionKey.OP_WRITE);
+      this.readBuffer.flip();
+      while (this.readBuffer.remaining() >= headerSize()) {
+        int requestFrameSize = frameSize(this.readBuffer, this.readBuffer.capacity());
+        if (this.readBuffer.remaining() < requestFrameSize) {
+          break;
+        }
+        int frameOffset = this.readBuffer.arrayOffset() + this.readBuffer.position();
+        ByteBuffer response =
+            this.requestHandler.handle(this.readBuffer.array(), frameOffset, requestFrameSize);
+        this.readBuffer.position(this.readBuffer.position() + requestFrameSize);
+        if (!publish(response)) {
+          break;
+        }
       }
-      this.isEnqueued.set(false);
-    } catch (IOException e) {
-      if (e instanceof ClosedChannelException) {
-        logger.warn(
-            "Client closed the connection! Outbound queue size: {}", this.outboundQueue.size());
-      } else {
-        logger.error("Exception occurred during writing: {}", e.getMessage(), e);
-      }
-      this.state.compareAndSet(
-          State.OPEN, State.CLOSING); // SeriputServer is going to close the connection
+      this.readBuffer.compact();
+    } catch (IOException | RuntimeException exception) {
+      LOGGER.error("Exception occurred while reading from a connection!", exception);
+      this.state = State.CLOSING;
     }
   }
 
-  private boolean doRead() {
+  /** Writes every queued response accepted by the connection's send buffer. */
+  void write() {
     try {
-      int read = this.connection.read(this.readBuffer);
-      if (read == -1) {
-        this.state.compareAndSet(State.OPEN, State.CLOSING);
-        return false;
+      ByteBuffer response;
+      while ((response = this.outbound.peek()) != null) {
+        this.connection.write(response);
+        if (response.hasRemaining()) {
+          return;
+        }
+        this.outbound.remove();
+        this.allocator.release(response);
       }
+      // Remove write interest
+      this.selectionKey.interestOps(this.selectionKey.interestOps() & ~SelectionKey.OP_WRITE);
+    } catch (IOException | RuntimeException exception) {
+      handleWriteFailure(exception);
+    }
+  }
+
+  void close() {
+    if (this.state == State.CLOSED) {
+      return;
+    }
+
+    this.state = State.CLOSED;
+    this.selectionKey.cancel();
+    try {
+      this.connection.close();
+    } catch (IOException exception) {
+      LOGGER.debug("Exception occurred while closing a connection.", exception);
+    }
+
+    ByteBuffer response;
+    while ((response = this.outbound.poll()) != null) {
+      this.allocator.release(response);
+    }
+  }
+
+  private boolean publish(ByteBuffer response) {
+    try {
+      if (this.outbound.isEmpty()) {
+        this.connection.write(response);
+        if (!response.hasRemaining()) {
+          this.allocator.release(response);
+          return true;
+        }
+      }
+      this.outbound.add(response);
+      // Add write interest
+      this.selectionKey.interestOps(this.selectionKey.interestOps() | SelectionKey.OP_WRITE);
       return true;
-    } catch (IOException e) {
-      logger.error("Exception occurred during reading: {}", e.getMessage(), e);
-      this.state.compareAndSet(State.OPEN, State.CLOSING);
+    } catch (IOException exception) {
+      this.allocator.release(response);
+      handleWriteFailure(exception);
       return false;
     }
   }
 
-  private void maybeDispatch() {
-    this.readBuffer.flip(); // Switch to read mode!
-    // Dispatch as much as frame possible
-    while (true) {
-      if (this.readBuffer.remaining() < headerSize()) {
-        break;
-      }
-
-      int bodySize = bodySize(this.readBuffer);
-      int frameSize = headerSize() + bodySize;
-      if (this.readBuffer.remaining() < frameSize) {
-        break;
-      }
-
-      // Extract the next frame from readBuffer
-      int frameStart = this.readBuffer.position();
-      int frameEnd = frameStart + frameSize;
-      ByteBuffer view = this.readBuffer.duplicate(); // This isn't full copy!
-      view.position(frameStart);
-      view.limit(frameEnd);
-      byte[] frame = acquireFrameBuffer(frameSize);
-      view.get(frame, 0, frameSize);
-      this.inboundQueue.add(frame); // Full request
-
-      // Set to the next frame's start.
-      this.readBuffer.position(frameEnd);
+  private void handleWriteFailure(Exception exception) {
+    if (exception instanceof ClosedChannelException) {
+      LOGGER.warn("Client closed the connection! Outbound queue size: {}", this.outbound.size());
+    } else {
+      LOGGER.error("Exception occurred while writing to connection!", exception);
     }
-    // Move any remaining bytes to the front, switch back to write mode
-    this.readBuffer.compact();
-  }
-
-  private Thread startWorkerThread() {
-    return Thread.ofVirtual()
-        .name(workerThreadName(this.client, this.clientConnectionIx))
-        .start(
-            () -> {
-              while (State.OPEN.equals(this.state.get())) {
-                try {
-                  byte[] request = this.inboundQueue.take();
-                  ByteBuffer response = this.requestHandler.handle(request);
-                  this.releaseFrameBuffer(request);
-                  this.outboundQueue.add(response);
-                  // Enqueue once per empty→non-empty transition to avoid redundant wakeups
-                  if (this.isEnqueued.compareAndSet(false, true)) {
-                    this.writePendingConnections.add(this);
-                    this.selectionKey.selector().wakeup();
-                  }
-                } catch (Exception e) {
-                  if (e instanceof InterruptedException && this.state.get().isClosureInProgress()) {
-                    logger.debug("Worked thread interrupted...");
-                    break; // Exit gracefully
-                  }
-                  logger.error("Exception occurred during handling the request!", e);
-                }
-              }
-              logger.info(
-                  "Worker thread is exiting, size of the inbound queue: {}",
-                  this.inboundQueue.size());
-            });
-  }
-
-  private byte[] acquireFrameBuffer(int frameSize) {
-    byte[] buffer = this.frameBufferPool.poll();
-    if (buffer != null && buffer.length >= frameSize) {
-      return buffer;
-    }
-    return new byte[frameSize];
-  }
-
-  private void releaseFrameBuffer(byte[] buffer) {
-    this.frameBufferPool.add(buffer);
-  }
-
-  private static String workerThreadName(SeriputClient client, int clientConnectionIx) {
-    return "seriput-worker[client=%s:%s,conn=%s]"
-        .formatted(client.address().getHostName(), client.port(), clientConnectionIx);
+    this.state = State.CLOSING;
   }
 
   enum State {
     OPEN,
     CLOSING,
-    CLOSED;
-
-    boolean isClosureInProgress() {
-      return this == CLOSING || this == CLOSED;
-    }
+    CLOSED,
   }
 }

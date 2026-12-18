@@ -1,168 +1,238 @@
 package io.seriput.server;
 
-import static io.seriput.server.fixture.RequestFixtures.*;
-import static io.seriput.server.fixture.ResponseFixtures.deserialize;
-import static java.util.Collections.emptyList;
-import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
-import static org.awaitility.Awaitility.await;
+import static io.seriput.server.fixture.RequestFixtures.testGetRequestPayload;
+import static io.seriput.server.fixture.RequestFixtures.testPutRequestPayload;
+import static java.net.StandardSocketOptions.SO_SNDBUF;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.*;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
-import com.google.common.primitives.Bytes;
-import io.seriput.common.HeapByteBufferAllocator;
-import io.seriput.common.ObjectMapperProvider;
 import io.seriput.common.PooledByteBufferAllocator;
-import io.seriput.common.serialization.response.Response;
-import io.seriput.common.serialization.response.ResponseStatus;
-import io.seriput.server.fixture.PartialWritePipeByteChannel;
-import io.seriput.server.fixture.PipeByteChannel;
 import io.seriput.server.serialization.response.ResponseSerializer;
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetAddress;
-import java.net.UnknownHostException;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
-import java.nio.channels.ByteChannel;
-import java.nio.channels.Pipe;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
-import java.time.Duration;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.util.Arrays;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
-import tools.jackson.databind.node.ObjectNode;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
 
 final class SeriputConnectionTest {
-  private static final PooledByteBufferAllocator allocator = new PooledByteBufferAllocator();
-  private static final ResponseSerializer responseSerializer =
-      new ResponseSerializer(new HeapByteBufferAllocator());
-  private static final SeriputClient client;
+  private static final PooledByteBufferAllocator ALLOCATOR = new PooledByteBufferAllocator();
+  private static final SeriputClient CLIENT;
+  private static final ResponseSerializer RESPONSE_SERIALIZER = new ResponseSerializer(ALLOCATOR);
 
   static {
     try {
-      client = new SeriputClient(InetAddress.getByName("localhost"), 6070);
-    } catch (UnknownHostException e) {
-      throw new RuntimeException(e);
+      CLIENT = new SeriputClient(InetAddress.getByName("localhost"), 6070);
+    } catch (IOException exception) {
+      throw new IllegalStateException(exception);
     }
   }
 
-  private ByteChannel connection;
+  // Client side connection. Send request to the worker through this.
+  private SocketChannel clientConnection;
+  // Server side connection.
+  private SocketChannel serverConnection;
   private Selector selector;
-  private Pipe.SinkChannel sinkChannel;
+  // The selection key of the server side connection.
   private SelectionKey selectionKey;
+  // Fake SeriputServer.
+  private ServerSocketChannel server;
 
   @BeforeEach
   void setUp() throws IOException {
-    this.connection = new PipeByteChannel();
+    this.server = ServerSocketChannel.open();
+    this.server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+    this.clientConnection = SocketChannel.open(this.server.getLocalAddress());
+    this.serverConnection = this.server.accept();
+    this.serverConnection.configureBlocking(false);
     this.selector = Selector.open();
-    Pipe pipe = Pipe.open();
-    this.sinkChannel = pipe.sink();
-    this.sinkChannel.configureBlocking(false);
-    this.selectionKey = this.sinkChannel.register(this.selector, 0);
+    this.selectionKey = this.serverConnection.register(this.selector, SelectionKey.OP_READ);
   }
 
   @AfterEach
   void cleanUp() throws IOException {
-    this.connection.close();
+    this.clientConnection.close();
+    this.serverConnection.close();
     this.selector.close();
-    this.sinkChannel.close();
+    this.server.close();
   }
 
   @Nested
+  @ExtendWith(MockitoExtension.class)
   final class Read {
+    @Test
+    void should_HandleRequest_When_RequestFrameArrivesAtOnce() throws IOException {
+      // given
+      var requestHandler = mock(RequestHandler.class);
+      when(requestHandler.handle(any(), anyInt(), anyInt())).thenReturn(RESPONSE_SERIALIZER.ok());
+      var underTest = createConnection(serverConnection, requestHandler);
+      clientConnection.write(ByteBuffer.wrap(testPutRequestPayload));
+
+      // when
+      readWhenReady(underTest);
+
+      // then
+      verify(requestHandler, times(1)).handle(any(), eq(0), eq(testPutRequestPayload.length));
+      // TODO: Verify also that the acquired response buffer is released. Same for other tests.
+    }
+
     @ParameterizedTest
-    @ValueSource(ints = {0, 5, 7})
-    void should_Read_From_Connection_Open(int numOfBytesToReadAtFirst /* Partial reads */)
+    @ValueSource(ints = {5, 7})
+    void should_HandleRequest_When_RequestFrameArrivesInParts(int firstPartLength)
         throws IOException {
       // given
       var requestHandler = mock(RequestHandler.class);
-      when(requestHandler.handle(any())).thenReturn(responseSerializer.ok());
-      var underTest =
-          new SeriputConnection(
-              allocator,
-              client,
-              0,
-              connection,
-              requestHandler,
-              selectionKey,
-              new ConcurrentLinkedQueue<>());
-
-      byte[] requestPart1 = new byte[numOfBytesToReadAtFirst];
-      byte[] requestPart2 = new byte[testPutRequestPayload.length - numOfBytesToReadAtFirst];
-      System.arraycopy(testPutRequestPayload, 0, requestPart1, 0, requestPart1.length);
-      System.arraycopy(
-          testPutRequestPayload, requestPart1.length, requestPart2, 0, requestPart2.length);
+      when(requestHandler.handle(any(), anyInt(), anyInt())).thenReturn(RESPONSE_SERIALIZER.ok());
+      var underTest = createConnection(serverConnection, requestHandler);
+      byte[] firstPart = Arrays.copyOfRange(testPutRequestPayload, 0, firstPartLength);
+      byte[] secondPart =
+          Arrays.copyOfRange(testPutRequestPayload, firstPartLength, testPutRequestPayload.length);
 
       // when
-      connection.write(ByteBuffer.wrap(requestPart1));
-      underTest.read();
-      connection.write(ByteBuffer.wrap(requestPart2));
-      underTest.read();
+      clientConnection.write(ByteBuffer.wrap(firstPart));
+      readWhenReady(underTest);
+      clientConnection.write(ByteBuffer.wrap(secondPart));
+      readWhenReady(underTest);
 
       // then
-      await()
-          .atMost(Duration.ofSeconds(1))
-          .untilAsserted(
-              () -> {
-                var requestCaptor = ArgumentCaptor.forClass(byte[].class);
-                verify(requestHandler, times(1)).handle(requestCaptor.capture());
-                assertThat(requestCaptor.getValue()).isEqualTo(testPutRequestPayload);
-              });
+      var requestCaptor = ArgumentCaptor.forClass(byte[].class);
+      verify(requestHandler, times(1))
+          .handle(requestCaptor.capture(), eq(0), eq(testPutRequestPayload.length));
+      assertThat(Arrays.copyOf(requestCaptor.getValue(), testPutRequestPayload.length))
+          .isEqualTo(testPutRequestPayload);
     }
 
     @Test
-    void should_Not_Do_Anything_When_No_DataAvailable_To_Read() throws IOException {
+    void should_SetClosing_When_ClientClosesConnection() throws IOException {
       // given
-      var requestHandler = mock(RequestHandler.class);
-      when(requestHandler.handle(any())).thenReturn(responseSerializer.ok());
-      var underTest =
-          new SeriputConnection(
-              allocator,
-              client,
-              0,
-              connection,
-              requestHandler,
-              selectionKey,
-              new ConcurrentLinkedQueue<>());
-      connection.write(ByteBuffer.wrap(testPutRequestPayload));
+      var underTest = createConnection(serverConnection, mock(RequestHandler.class));
+      clientConnection.close();
 
       // when
-      underTest.read(); // Reads the full request
-      await().until(underTest::isEnqueued); // Request is handled
-      underTest.write(); // Writes the full response
-      await().until(() -> !underTest.isEnqueued()); // Response is written
-      underTest.read(); // Nothing to read, nothing to do
+      readWhenReady(underTest);
 
       // then
-      verify(requestHandler, times(1)).handle(any());
-      verifyNoMoreInteractions(requestHandler);
-      assertThat(underTest.isEnqueued()).isFalse();
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
     }
 
     @Test
-    void should_Set_State_As_CLOSING_When_Client_Closes_The_Connection() throws IOException {
+    void should_NotHandleRequest_When_NoBytesAreAvailable() {
       // given
       var requestHandler = mock(RequestHandler.class);
-      when(requestHandler.handle(any())).thenReturn(responseSerializer.ok());
-      var underTest =
-          new SeriputConnection(
-              allocator,
-              client,
-              0,
-              connection,
-              requestHandler,
-              selectionKey,
-              new ConcurrentLinkedQueue<>());
-      connection.close();
+      var underTest = createConnection(serverConnection, requestHandler);
 
       // when
       underTest.read();
+
+      // then
+      verifyNoInteractions(requestHandler);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.OPEN);
+    }
+
+    @Test
+    void should_NotHandleRequest_When_RequestFrameIsNotComplete(@Mock RequestHandler requestHandler)
+        throws IOException {
+      // given
+      var underTest = createConnection(serverConnection, requestHandler);
+      clientConnection.write(
+          ByteBuffer.wrap(testPutRequestPayload, 0, testPutRequestPayload.length - 1));
+
+      // when
+      readWhenReady(underTest);
+
+      // then
+      verifyNoInteractions(requestHandler);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.OPEN);
+    }
+
+    @Test
+    void should_EnqueueResponseAndSetWriteInterest_When_OutboundQueueIsNotEmpty(
+        @Mock PooledByteBufferAllocator allocator, @Mock RequestHandler requestHandler)
+        throws IOException {
+      // given
+      serverConnection.setOption(SO_SNDBUF, 4096); // 4 KB
+      // 1 MB, so it cannot be written at once to the 4 KB socket buffer.
+      var firstResponse = ByteBuffer.allocate(1024 * 1024);
+      var secondResponse = ByteBuffer.allocate(1);
+      when(requestHandler.handle(any(), anyInt(), anyInt()))
+          .thenReturn(firstResponse, secondResponse);
+      var underTest =
+          new SeriputConnection(allocator, CLIENT, serverConnection, requestHandler, selectionKey);
+      clientConnection.write(ByteBuffer.wrap(testGetRequestPayload));
+      // Some bytes of the first response are written to the socket buffer, but not all.
+      readWhenReady(underTest);
+      assertThat(underTest.outbound()).containsExactly(firstResponse);
+      // Clear the first response's write interest so the second must enable it again.
+      selectionKey.interestOps(SelectionKey.OP_READ);
+      clientConnection.write(ByteBuffer.wrap(testGetRequestPayload));
+
+      // when
+      readWhenReady(underTest);
+
+      // then
+      assertThat(underTest.outbound()).containsExactly(firstResponse, secondResponse);
+      assertThat(selectionKey.interestOps())
+          .isEqualTo(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+      assertThat(secondResponse.position()).isZero();
+      verifyNoInteractions(allocator);
+    }
+
+    @Test
+    void should_SetClosing_When_ExceptionIsThrown(@Mock RequestHandler requestHandler)
+        throws IOException {
+      // given
+      var underTest = createConnection(serverConnection, requestHandler);
+      when(requestHandler.handle(any(), anyInt(), anyInt()))
+          .thenThrow(new RuntimeException("Test exception"));
+      clientConnection.write(ByteBuffer.wrap(testGetRequestPayload));
+
+      // when
+      readWhenReady(underTest);
+
+      // then
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
+    }
+
+    @Test
+    void
+        should_SetClosingAndReleaseAllocatedResponseBuffer_When_ExceptionIsThrownAfterResponseWrite(
+            @Mock PooledByteBufferAllocator allocator, @Mock RequestHandler requestHandler)
+            throws IOException {
+      // given
+      when(requestHandler.handle(any(), anyInt(), anyInt()))
+          .thenReturn(ByteBuffer.allocate(1)); // 1 MB
+      doThrow(new RuntimeException("Test exception")).when(allocator).release(any());
+      clientConnection.write(ByteBuffer.wrap(testGetRequestPayload));
+      var underTest =
+          new SeriputConnection(allocator, CLIENT, serverConnection, requestHandler, selectionKey);
+      readWhenReady(underTest);
+
+      // when
+      underTest.write();
 
       // then
       assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
@@ -170,217 +240,170 @@ final class SeriputConnectionTest {
   }
 
   @Nested
+  @ExtendWith(MockitoExtension.class)
   final class Write {
-    @Test
-    @SuppressWarnings("unchecked")
-    void should_Write_To_Connection_Open() throws IOException {
-      // given
-      var underTest =
-          new SeriputConnection(
-              allocator,
-              client,
-              0,
-              connection,
-              new RequestHandlerImpl(responseSerializer, emptyList()),
-              selectionKey,
-              new ConcurrentLinkedQueue<>());
+    @Mock private PooledByteBufferAllocator allocator;
+    @Mock private RequestHandler requestHandler;
+    private SeriputConnection underTest;
 
-      var requests =
-          ByteBuffer.wrap(
-              Bytes.concat(
-                  testPutRequestPayload,
-                  testGetRequestPayload,
-                  testDeleteRequestPayload,
-                  testGetRequestPayload));
-      connection.write(requests); // Client sends the requests
-      underTest.read(); // Server reads the requests
-
-      // when
-      await()
-          .until(
-              () -> {
-                underTest.write();
-                return !underTest.isEnqueued(); // Writing is finished
-              });
-
-      // then
-      var responsePayloads = ByteBuffer.wrap(new byte[1024]);
-      connection.read(responsePayloads);
-      var responses =
-          deserialize(new ByteArrayInputStream(responsePayloads.array()), 4, ObjectNode.class);
-      // verify PUT response
-      var putResponse = (Response<ObjectNode>) responses[0];
-      assertThat(putResponse.status()).isEqualTo(ResponseStatus.OK);
-      assertThat(putResponse.value()).isEqualTo(null);
-      // verify GET response
-      var getResponse = (Response<ObjectNode>) responses[1];
-      assertThat(getResponse.status()).isEqualTo(ResponseStatus.OK);
-      var expectedValue =
-          ObjectMapperProvider.getInstance().convertValue(testValue, ObjectNode.class);
-      assertThat(getResponse.value()).isEqualTo(expectedValue);
-      // verify DELETE response
-      var deleteResponse = (Response<ObjectNode>) responses[2];
-      assertThat(deleteResponse.status()).isEqualTo(ResponseStatus.OK);
-      assertThat(deleteResponse.value()).isEqualTo(null);
-      // verify GET response
-      getResponse = (Response<ObjectNode>) responses[3];
-      assertThat(getResponse.status()).isEqualTo(ResponseStatus.NOT_FOUND);
-      assertThat(getResponse.value()).isEqualTo(null);
+    @BeforeEach
+    void setUp() {
+      selectionKey.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+      underTest =
+          new SeriputConnection(allocator, CLIENT, serverConnection, requestHandler, selectionKey);
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void should_Handle_Full_Tcp_SendBuffer() throws IOException {
+    void should_WriteAndReleaseQueuedResponsesInOrder() throws IOException {
       // given
-      var connection = new PartialWritePipeByteChannel(3);
-      var requestHandler = mock(RequestHandler.class);
-      when(requestHandler.handle(any()))
-          .thenReturn(responseSerializer.notFound(), responseSerializer.notFound());
-      var underTest =
-          new SeriputConnection(
-              allocator,
-              client,
-              0,
-              connection,
-              requestHandler,
-              selectionKey,
-              new ConcurrentLinkedQueue<>());
-
-      var requests = ByteBuffer.wrap(Bytes.concat(testGetRequestPayload, testDeleteRequestPayload));
-      while (connection.write(requests) > 0) { // Client writes the full requests
-        connection.write(requests);
-      }
-      underTest.read(); // Server reads the full requests
-
-      // when
-      await()
-          .atMost(Duration.ofSeconds(1))
-          .until(
-              () -> {
-                underTest.write();
-                return !underTest.isEnqueued(); // Writing is finished
-              });
-
-      // then
-      var responsePayloads = ByteBuffer.wrap(new byte[1024]);
-      connection.read(responsePayloads);
-      var responses =
-          deserialize(new ByteArrayInputStream(responsePayloads.array()), 2, ObjectNode.class);
-      // verify GET response
-      var getResponse = (Response<ObjectNode>) responses[0];
-      assertThat(getResponse.status()).isEqualTo(ResponseStatus.NOT_FOUND);
-      assertThat(getResponse.value()).isEqualTo(null);
-      // verify DELETE response
-      var deleteResponse = (Response<ObjectNode>) responses[1];
-      assertThat(deleteResponse.status()).isEqualTo(ResponseStatus.NOT_FOUND);
-      assertThat(deleteResponse.value()).isEqualTo(null);
-    }
-
-    @Test
-    void should_Set_State_As_CLOSING_When_Client_Closes_The_Connection() throws IOException {
-      // given
-      var requestHandler = mock(RequestHandler.class);
-      when(requestHandler.handle(any())).thenReturn(responseSerializer.notFound());
-      var underTest =
-          new SeriputConnection(
-              allocator,
-              client,
-              0,
-              connection,
-              requestHandler,
-              selectionKey,
-              new ConcurrentLinkedQueue<>());
-
-      var requests = ByteBuffer.wrap(Bytes.concat(testGetRequestPayload, testDeleteRequestPayload));
-      connection.write(requests); // Client writes the full requests
-      underTest.read(); // Server reads the full requests
-      connection.close(); // Client closes the connection
-
-      await()
-          .atMost(Duration.ofSeconds(1))
-          .untilAsserted(
-              () -> { // connection.write(response) won't happen until request is handled
-                // when
-                underTest.write();
-
-                // then
-                assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
-              });
-    }
-
-    @Test
-    void should_Clear_IsEnqueued_When_NothingAvailable_To_Write() throws IOException {
-      // given
-      var underTest =
-          new SeriputConnection(
-              allocator,
-              client,
-              0,
-              connection,
-              new RequestHandlerImpl(responseSerializer, emptyList()),
-              selectionKey,
-              new ConcurrentLinkedQueue<>());
-      connection.write(ByteBuffer.wrap(testGetRequestPayload));
-      underTest.read();
-      await().atMost(Duration.ofSeconds(1)).until(underTest::isEnqueued);
+      var first = ByteBuffer.wrap(new byte[] {1});
+      var second = ByteBuffer.wrap(new byte[] {2});
+      underTest.outbound().add(first);
+      underTest.outbound().add(second);
 
       // when
       underTest.write();
 
       // then
-      assertThat(underTest.isEnqueued()).isFalse();
+      var actual = clientConnection.socket().getInputStream().readNBytes(2);
+      assertThat(actual).containsExactly(1, 2);
+      var order = inOrder(allocator);
+      order.verify(allocator).release(same(first));
+      order.verify(allocator).release(same(second));
+    }
+
+    @Test
+    void should_ClearWriteInterest_When_OutboundQueueIsDrained() {
+      // given
+      underTest.outbound().add(ByteBuffer.allocate(1));
+
+      // when
+      underTest.write();
+
+      // then
+      assertThat(underTest.outbound()).isEmpty();
+      assertThat(selectionKey.interestOps()).isEqualTo(SelectionKey.OP_READ);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void should_KeepResponseQueuedAndRetainWriteInterest_When_ResponseIsNotFullyWritten(
+        int bytesWritten, @Mock SocketChannel channel) throws IOException {
+      // given
+      underTest = new SeriputConnection(allocator, CLIENT, channel, requestHandler, selectionKey);
+      var response = ByteBuffer.allocate(2);
+      underTest.outbound().add(response);
+      when(channel.write(any(ByteBuffer.class)))
+          .thenAnswer(
+              invocation -> {
+                ByteBuffer source = invocation.getArgument(0);
+                source.position(source.position() + bytesWritten);
+                return bytesWritten;
+              });
+
+      // when
+      underTest.write();
+
+      // then
+      verify(channel).write(same(response));
+      assertThat(underTest.outbound().peek()).isSameAs(response);
+      assertThat(response.position()).isEqualTo(bytesWritten);
+      assertThat(selectionKey.interestOps())
+          .isEqualTo(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+      verifyNoInteractions(allocator);
+    }
+
+    @Test
+    void should_SetClosing_When_ConnectionIsClosed() throws IOException {
+      // given
+      underTest.outbound().add(ByteBuffer.allocate(1));
+      serverConnection.close();
+
+      // when
+      underTest.write();
+
+      // then
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
+    }
+
+    @Test
+    void should_SetClosing_When_RuntimeExceptionIsThrown() {
+      // given
+      var response = ByteBuffer.allocate(1);
+      underTest.outbound().add(response);
+      doThrow(new RuntimeException()).when(allocator).release(any());
+
+      // when
+      underTest.write();
+
+      // then
+      verify(allocator).release(same(response));
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSING);
     }
   }
 
-  @Test
-  @SuppressWarnings("unchecked")
-  void should_Not_Exit_When_RequestHandler_Throws_Exception() throws IOException {
-    // given
-    var requestHandler = mock(RequestHandler.class);
-    when(requestHandler.handle(any()))
-        .thenAnswer(
-            invocation -> {
-              var request = invocation.getArgument(0, byte[].class);
-              if (Arrays.equals(request, testPutRequestPayload)) {
-                Thread.sleep(250);
-                throw new RuntimeException("Something went wrong!");
-              } else {
-                return responseSerializer.notFound();
-              }
-            });
-    var underTest =
-        new SeriputConnection(
-            allocator,
-            client,
-            0,
-            connection,
-            requestHandler,
-            selectionKey,
-            new ConcurrentLinkedQueue<>());
-    // Client writes the full requests
-    connection.write(ByteBuffer.wrap(Bytes.concat(testPutRequestPayload, testGetRequestPayload)));
+  @Nested
+  @ExtendWith(MockitoExtension.class)
+  final class Close {
+    @Mock private RequestHandler requestHandler;
 
-    await()
-        .atMost(Duration.ofSeconds(1))
-        .untilAsserted(
-            () -> { // Await for RequestHandler
-              // when
-              underTest.read(); // Server reads the full requests and dispatches
-              underTest.write();
+    @Test
+    void should_SetClosedAndCancelSelectionKeyAndCloseChannel() {
+      // given
+      var underTest = createConnection(serverConnection, requestHandler);
 
-              // then
-              var requestCaptor = ArgumentCaptor.forClass(byte[].class);
-              verify(requestHandler, times(2)).handle(requestCaptor.capture());
-              assertThat(requestCaptor.getAllValues().getFirst()).isEqualTo(testPutRequestPayload);
-              assertThat(requestCaptor.getAllValues().getLast()).isEqualTo(testGetRequestPayload);
-              ByteBuffer responsePayloads = ByteBuffer.wrap(new byte[testGetRequestPayload.length]);
-              connection.read(responsePayloads);
-              var responses =
-                  deserialize(
-                      new ByteArrayInputStream(responsePayloads.array()), 1, ObjectNode.class);
-              var getResponse = (Response<ObjectNode>) responses[0];
-              assertThat(getResponse.status()).isEqualTo(ResponseStatus.NOT_FOUND);
-              assertThat(getResponse.value()).isNull();
-            });
+      // when
+      underTest.close();
+
+      // then
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSED);
+      assertThat(selectionKey.isValid()).isFalse();
+      assertThat(serverConnection.isOpen()).isFalse();
+    }
+
+    @Test
+    void should_ReleaseAllQueuedResponses_When_OutboundQueueIsNotEmpty(
+        @Mock PooledByteBufferAllocator allocator) {
+      // given
+      var underTest =
+          new SeriputConnection(allocator, CLIENT, serverConnection, requestHandler, selectionKey);
+      var first = ByteBuffer.allocate(1);
+      var second = ByteBuffer.allocate(1);
+      underTest.outbound().add(first);
+      underTest.outbound().add(second);
+
+      // when
+      underTest.close();
+
+      // then
+      verify(allocator).release(same(first));
+      verify(allocator).release(same(second));
+      assertThat(underTest.outbound()).isEmpty();
+    }
+
+    @Test
+    void should_DoNothing_When_ConnectionIsAlreadyClosed(
+        @Mock SocketChannel channel, @Mock SelectionKey key) {
+      // given
+      var underTest = new SeriputConnection(ALLOCATOR, CLIENT, channel, requestHandler, key);
+      underTest.close();
+      clearInvocations(key, channel);
+
+      // when
+      underTest.close();
+
+      // then
+      verifyNoInteractions(key, channel);
+      assertThat(underTest.state()).isEqualTo(SeriputConnection.State.CLOSED);
+    }
+  }
+
+  private SeriputConnection createConnection(SocketChannel channel, RequestHandler requestHandler) {
+    return new SeriputConnection(ALLOCATOR, CLIENT, channel, requestHandler, selectionKey);
+  }
+
+  private void readWhenReady(SeriputConnection underTest) throws IOException {
+    int selected = this.selector.select(_ -> underTest.read(), 1_000);
+    assertThat(selected).as("Readable connection within one second").isOne();
   }
 }

@@ -1,16 +1,23 @@
 package io.seriput.server;
 
+import static java.util.Optional.ofNullable;
+
 import java.io.IOException;
-import java.util.Optional;
 
 final class Main {
-  public static void main(String[] args) throws IOException, InterruptedException {
-    int port =
-        Optional.ofNullable(System.getenv("SERIPUT_PORT")).map(Integer::parseInt).orElse(8080);
-    SeriputServer server = new SeriputServer(port);
+  public static void main() throws IOException, InterruptedException {
+    SeriputServer server = SeriputServer.builder(port()).ioWorkerCount(ioWorkerCount()).build();
     addShutdownHookToClose(server);
     server.start();
     server.awaitShutdown();
+  }
+
+  private static int port() {
+    return ofNullable(System.getenv("SERIPUT_PORT")).map(Integer::parseInt).orElse(8080);
+  }
+
+  private static int ioWorkerCount() {
+    return ofNullable(System.getenv("SERIPUT_IO_WORKER_COUNT")).map(Integer::parseInt).orElse(2);
   }
 
   // Note: Shutdown hook won't fire when running via `./gradlew :server:run` because Gradle kills

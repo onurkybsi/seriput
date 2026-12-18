@@ -11,12 +11,10 @@ public enum KeyType {
   }
 
   public static KeyType fromByte(byte typeId) {
-    for (KeyType keyType : values()) {
-      if (keyType.typeId == typeId) {
-        return keyType;
-      }
-    }
-    return null;
+    return switch (typeId) {
+      case 0x01 -> UTF8;
+      default -> null;
+    };
   }
 
   public byte typeId() {

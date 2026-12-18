@@ -1,45 +1,56 @@
 package io.seriput.server;
 
-import static org.assertj.core.api.AssertionsForClassTypes.*;
+import static io.seriput.server.fixture.RequestFixtures.testGetRequestPayload;
+import static java.net.InetAddress.getLoopbackAddress;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 import io.seriput.common.HeapByteBufferAllocator;
+import io.seriput.common.PooledByteBufferAllocator;
 import io.seriput.common.serialization.request.KeyType;
 import io.seriput.common.serialization.request.RequestSerializer;
 import io.seriput.common.serialization.request.ValueType;
 import io.seriput.server.fixture.SeriputClient;
 import io.seriput.server.serialization.response.ResponseSerializer;
 import java.io.IOException;
+import java.net.Socket;
 import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 import tools.jackson.databind.node.ObjectNode;
 
 final class SeriputServerTest {
   private static final int SERVER_PORT = 8080;
-  private static final RequestSerializer<String, ObjectNode> serializer =
+  private static final RequestSerializer<String, ObjectNode> requestSerializer =
       RequestSerializer.build(KeyType.UTF8, ValueType.JSON_UTF8, new HeapByteBufferAllocator());
   private static final ResponseSerializer responseSerializer =
       new ResponseSerializer(new HeapByteBufferAllocator());
 
   private RequestHandler requestHandler;
-
   private SeriputServer underTest;
 
   @BeforeEach
   void setUp() throws Exception {
     this.requestHandler = mock(RequestHandler.class);
-    when(requestHandler.handle(any())).thenReturn(responseSerializer.ok());
-    this.underTest = new SeriputServer(SERVER_PORT, requestHandler);
+    when(requestHandler.handle(any(), anyInt(), anyInt())).thenReturn(responseSerializer.ok());
+    this.underTest =
+        SeriputServer.builder(SERVER_PORT).ioWorkerCount(1).requestHandler(requestHandler).build();
   }
 
   @AfterEach
@@ -54,9 +65,9 @@ final class SeriputServerTest {
   }
 
   @Nested
-  class Lifecycle {
+  final class Lifecycle {
     @Test
-    void should_Transition_From_READY_To_RUNNING_On_Start() throws IOException {
+    void should_Transition_From_READY_To_RUNNING_When_Start() throws IOException {
       // given
 
       // when & then
@@ -65,12 +76,8 @@ final class SeriputServerTest {
       assertThat(underTest.state()).isEqualTo(SeriputServer.State.RUNNING);
     }
 
-    @ParameterizedTest
-    @EnumSource(
-        value = SeriputServer.State.class,
-        mode = EnumSource.Mode.EXCLUDE,
-        names = {"RUNNING"})
-    void should_Throw_IllegalStateException_On_Start_When_Server_Is_Already_Running()
+    @Test
+    void should_Throw_IllegalStateExceptionOnStart_When_ServerIsAlreadyRunning()
         throws IOException {
       // given
       underTest.start();
@@ -82,21 +89,33 @@ final class SeriputServerTest {
     }
 
     @Test
-    void should_Start_EventLoop_On_Server_Thread() throws IOException {
+    @SuppressWarnings("java:S1117")
+    void should_CloseResources_When_ClosedBeforeStart() throws Exception {
       // given
+      var allocator = new PooledByteBufferAllocator();
+      try (var channel = ServerSocketChannel.open();
+          var selector = Selector.open();
+          var firstWorker = new SeriputIoWorker(0, allocator, requestHandler);
+          var secondWorker = new SeriputIoWorker(1, allocator, requestHandler)) {
+        var workers = List.of(firstWorker, secondWorker);
+        var underTest = new SeriputServer(allocator, channel, workers, 0, requestHandler, selector);
 
-      // when
-      underTest.start();
+        // when
+        underTest.close();
 
-      // then
-      await()
-          .untilAsserted(
-              () -> assertThat(underTest.state()).isEqualTo(SeriputServer.State.RUNNING));
+        // then
+        assertThat(underTest.state()).isEqualTo(SeriputServer.State.CLOSED);
+        assertThat(channel.isOpen()).isFalse();
+        assertThat(selector.isOpen()).isFalse();
+        for (var worker : workers) {
+          assertThat(worker.state()).isEqualTo(SeriputIoWorker.State.CLOSED);
+          assertThat(worker.selector().isOpen()).isFalse();
+        }
+      }
     }
 
     @Test
-    void awaitShutdown_should_Block_Until_Server_Is_Closed()
-        throws IOException, InterruptedException {
+    void awaitShutdown_should_Block_UntilServerIsClosed() throws IOException, InterruptedException {
       // given
       long serverStart = System.currentTimeMillis();
       underTest.start();
@@ -121,9 +140,9 @@ final class SeriputServerTest {
   }
 
   @Nested
-  class ConnectionAcceptance {
+  final class ConnectionAcceptance {
     @Test
-    void should_Accept_New_Connection() throws Exception {
+    void should_Register_ConnectionsToServerSelector_When_SingleReactorMode() throws Exception {
       // given
       underTest.start();
       var client = SeriputClient.of("localhost", SERVER_PORT);
@@ -136,17 +155,17 @@ final class SeriputServerTest {
                 assertThat(client.tryToConnect()).isTrue();
                 assertThat(client.isConnected()).isTrue();
                 var connections = underTest.connections().entrySet();
-                assertThat(connections.size()).isEqualTo(1);
+                assertThat(connections).hasSize(1);
                 var seriputClient = connections.stream().findFirst().orElseThrow();
                 assertThat(seriputClient.getKey().address().getHostName()).isEqualTo("localhost");
                 assertThat(seriputClient.getKey().port()).isEqualTo(client.localPort());
-                assertThat(seriputClient.getValue().size()).isEqualTo(1);
+                assertThat(seriputClient.getValue()).hasSize(1);
               });
       client.close();
     }
 
     @Test
-    void should_Register_New_Connection_With_OP_READ() throws IOException {
+    void should_Register_ConnectionsAsReadable_When_SingleReactorMode() throws IOException {
       // given
       underTest.start();
       var client = SeriputClient.of("localhost", SERVER_PORT);
@@ -170,20 +189,60 @@ final class SeriputServerTest {
               });
       client.close();
     }
+
+    @Test
+    @SuppressWarnings("java:S1117")
+    void should_RegisterConnectionsWithIoWorkersInRoundRobinOrder_When_MultiReactorMode()
+        throws Exception {
+      // given
+      var allocator = new PooledByteBufferAllocator();
+      try (var channel = ServerSocketChannel.open();
+          var selector = Selector.open();
+          var firstWorker = new SeriputIoWorker(0, allocator, requestHandler);
+          var secondWorker = new SeriputIoWorker(1, allocator, requestHandler);
+          var underTest =
+              new SeriputServer(
+                  allocator,
+                  channel,
+                  List.of(firstWorker, secondWorker),
+                  0,
+                  requestHandler,
+                  selector)) {
+        underTest.start();
+        int port = channel.socket().getLocalPort();
+
+        // when
+        try (var first = new Socket(getLoopbackAddress(), port);
+            var second = new Socket(getLoopbackAddress(), port);
+            var third = new Socket(getLoopbackAddress(), port);
+            var fourth = new Socket(getLoopbackAddress(), port)) {
+          // then
+          await()
+              .untilAsserted(
+                  () -> {
+                    assertThat(registeredClientPorts(firstWorker.selector()))
+                        .containsExactlyInAnyOrder(first.getLocalPort(), third.getLocalPort());
+                    assertThat(registeredClientPorts(secondWorker.selector()))
+                        .containsExactlyInAnyOrder(second.getLocalPort(), fourth.getLocalPort());
+                  });
+        }
+      }
+    }
   }
 
   @Nested
-  class ReadingWriting {
+  final class ReadingWriting {
     @Test
-    void should_Read_From_SeriputConnection_When_SelectionKey_Is_Applicable() throws IOException {
+    void should_Read_FromSeriputConnection_When_SelectionKeyIsApplicable() throws IOException {
       // given
       underTest.start();
       var client = SeriputClient.of("localhost", SERVER_PORT);
-      when(requestHandler.handle(any())).thenReturn(responseSerializer.notFound());
+      when(requestHandler.handle(any(), anyInt(), anyInt()))
+          .thenReturn(responseSerializer.notFound());
 
       // when
       await().until(client::tryToConnect);
-      var request = serializer.serializeGet("user:1");
+      var request = requestSerializer.serializeGet("user:1");
       var requestBytes = new byte[request.limit()];
       request.get(requestBytes);
       client.write(requestBytes);
@@ -191,20 +250,35 @@ final class SeriputServerTest {
       // then
       await()
           .atMost(Duration.ofSeconds(1))
-          .untilAsserted(() -> verify(requestHandler, times(1)).handle(requestBytes));
+          .untilAsserted(
+              () ->
+                  verify(requestHandler, times(1))
+                      .handle(
+                          argThat(
+                              buffer ->
+                                  Arrays.equals(
+                                      buffer,
+                                      0,
+                                      requestBytes.length,
+                                      requestBytes,
+                                      0,
+                                      requestBytes.length)),
+                          eq(0),
+                          eq(requestBytes.length)));
       client.close();
     }
 
     @Test
-    void should_Write_Into_SeriputConnection_When_SelectionKey_Is_Applicable() throws IOException {
+    void should_Write_IntoSeriputConnection_When_SelectionKeyIsApplicable() throws IOException {
       // given
       underTest.start();
       var client = SeriputClient.of("localhost", SERVER_PORT);
-      when(requestHandler.handle(any())).thenReturn(responseSerializer.notFound());
+      when(requestHandler.handle(any(), anyInt(), anyInt()))
+          .thenReturn(responseSerializer.notFound());
 
       // when
       await().until(client::tryToConnect);
-      var requestBuffer = serializer.serializeGet("user:1");
+      var requestBuffer = requestSerializer.serializeGet("user:1");
       var requestBytes = new byte[requestBuffer.limit()];
       requestBuffer.get(requestBytes);
       client.write(requestBytes);
@@ -232,45 +306,13 @@ final class SeriputServerTest {
   }
 
   @Nested
-  class WriteInterestManagement {
+  final class ConnectionLifecycle {
     @Test
-    void should_Clear_OP_WRITE_When_Connection_IsNot_WritePending() throws IOException {
+    void should_Close_Connection_When_ConnectionState_Is_CLOSING() throws IOException {
       // given
       underTest.start();
       var client = SeriputClient.of("localhost", SERVER_PORT);
-      await().until(client::tryToConnect);
-      var requestBuffer = serializer.serializeGet("user:1");
-      var requestBytes = new byte[requestBuffer.limit()];
-      requestBuffer.get(requestBytes);
-      when(requestHandler.handle(any())).thenReturn(responseSerializer.ok());
-
-      // when
-      client.write(requestBytes);
-      var expectedResponse = responseSerializer.ok();
-      await()
-          .atMost(Duration.ofSeconds(1))
-          .until(() -> client.available() >= expectedResponse.limit());
-
-      // then: OP_WRITE is cleared after write() drains the response
-      var connectionKey =
-          underTest.selector().keys().stream()
-              .filter(k -> k.attachment() instanceof SeriputConnection)
-              .findFirst()
-              .orElseThrow();
-      assertThat(connectionKey.interestOps() & SelectionKey.OP_WRITE).isZero();
-      client.close();
-    }
-  }
-
-  @Nested
-  class ConnectionLifecycle {
-    @Test
-    @SuppressWarnings("resource")
-    void should_Close_Connection_When_Connection_State_Is_CLOSING() throws IOException {
-      // given
-      underTest.start();
-      var client = SeriputClient.of("localhost", SERVER_PORT);
-      AtomicReference<SeriputConnection> connection = new AtomicReference<>();
+      var connection = new AtomicReference<SeriputConnection>();
       await()
           .until(
               () -> {
@@ -278,14 +320,13 @@ final class SeriputServerTest {
                   var connections =
                       underTest.connections().values().stream().findFirst().orElseThrow();
                   connection.set(connections.stream().findFirst().orElseThrow());
-                  connection.get().state(SeriputConnection.State.CLOSING);
                   return true;
                 }
                 return false;
               });
 
       // when
-      underTest.selector().wakeup();
+      client.close(); // Triggers TCP FIN from client side.
 
       // then
       await()
@@ -293,13 +334,12 @@ final class SeriputServerTest {
               () -> {
                 assertThat(connection.get().state()).isEqualTo(SeriputConnection.State.CLOSED);
                 assertThat(connection.get().connection().isOpen()).isFalse();
-                assertThat(connection.get().workerThread().isAlive()).isFalse();
-                assertThat(underTest.connections().isEmpty()).isTrue();
+                assertThat(underTest.connections()).isEmpty();
               });
     }
 
     @Test
-    void should_Cancel_SelectionKey_On_Connection_Close() throws IOException {
+    void should_Unregister_SelectionKey_When_ConnectionIsClosed() throws IOException {
       // given
       underTest.start();
       var client = SeriputClient.of("localhost", SERVER_PORT);
@@ -318,53 +358,56 @@ final class SeriputServerTest {
               .filter(k -> k.attachment() instanceof SeriputConnection)
               .findFirst()
               .orElseThrow();
-      var connection = (SeriputConnection) selectionKey.attachment();
 
       // when
-      connection.state(SeriputConnection.State.CLOSING);
-      serverSelector.wakeup();
+      client.close();
 
       // then
-      await().untilAsserted(() -> assertThat(selectionKey.isValid()).isFalse());
-      client.close();
+      await()
+          .untilAsserted(
+              () -> {
+                assertThat(selectionKey.isValid()).isFalse();
+                assertThat(serverSelector.keys()).doesNotContain(selectionKey);
+              });
     }
 
     @Test
-    void should_Not_Close_Connection_When_Its_State_Is_OPEN() throws IOException {
+    void should_KeepOtherConnectionsOpen_When_OneClientDisconnects() throws IOException {
       // given
+      when(requestHandler.handle(any(), anyInt(), anyInt()))
+          .thenAnswer(_ -> responseSerializer.notFound());
       underTest.start();
-      var client = SeriputClient.of("localhost", SERVER_PORT);
-      var serverSelector = underTest.selector();
-      await()
-          .until(
-              () -> {
-                if (client.tryToConnect()) {
-                  return serverSelector.keys().stream()
-                      .anyMatch(k -> k.attachment() instanceof SeriputConnection);
-                }
-                return false;
-              });
-      var selectionKey =
-          serverSelector.keys().stream()
-              .filter(k -> k.attachment() instanceof SeriputConnection)
-              .findFirst()
-              .orElseThrow();
-      var connection = (SeriputConnection) selectionKey.attachment();
+      var selector = underTest.selector();
+      try (var first = new Socket(getLoopbackAddress(), SERVER_PORT);
+          var second = new Socket(getLoopbackAddress(), SERVER_PORT);
+          var third = new Socket(getLoopbackAddress(), SERVER_PORT)) {
+        await().untilAsserted(() -> assertThat(registeredClientPorts(selector)).hasSize(3));
 
-      // when
-      serverSelector.wakeup();
+        // when
+        second.close();
 
-      // then
-      assertThat(selectionKey.isValid()).isTrue();
-      assertThat(connection.state()).isEqualTo(SeriputConnection.State.OPEN);
-      client.close();
+        // then
+        await()
+            .untilAsserted(
+                () ->
+                    assertThat(registeredClientPorts(selector))
+                        .containsExactlyInAnyOrder(first.getLocalPort(), third.getLocalPort()));
+        var expected = responseSerializer.notFound().array();
+        for (var client : List.of(first, third)) {
+          client.setSoTimeout(2000);
+          client.getOutputStream().write(testGetRequestPayload);
+          var actual = client.getInputStream().readNBytes(expected.length);
+          assertThat(actual).isEqualTo(expected);
+        }
+      }
     }
   }
 
   @Nested
-  class ServerShutdown {
+  final class ServerShutdown {
     @Test
-    void should_Close_All_Connections_On_Server_Shutdown() throws Exception {
+    @SuppressWarnings("null")
+    void should_Close_AllConnections_When_SingleReactorMode() throws Exception {
       // given
       underTest.start();
       var clients =
@@ -383,48 +426,69 @@ final class SeriputServerTest {
 
       // when
       underTest.close();
+      underTest.awaitShutdown();
 
       // then
-      underTest.awaitShutdown();
       assertThat(selectionKeys.stream().noneMatch(SelectionKey::isValid)).isTrue();
       for (var client : clients) {
-        assertThat(client.read(Integer.MAX_VALUE).limit()).isZero();
+        assertThat(client.read(Integer.MAX_VALUE).remaining()).isZero();
         client.close();
       }
     }
 
     @Test
-    void should_Interrupt_All_WorkerThreads_On_Shutdown() throws Exception {
+    @SuppressWarnings("java:S1117")
+    void should_Close_AllIoWorkers_When_MultiReactorMode() throws Exception {
+      // given
+      var allocator = new PooledByteBufferAllocator();
+      try (var channel = ServerSocketChannel.open();
+          var selector = Selector.open();
+          var firstWorker = new SeriputIoWorker(0, allocator, requestHandler);
+          var secondWorker = new SeriputIoWorker(1, allocator, requestHandler)) {
+        var workers = List.of(firstWorker, secondWorker);
+        try (var underTest =
+            new SeriputServer(allocator, channel, workers, 0, requestHandler, selector)) {
+          underTest.start();
+          for (var worker : workers) {
+            assertThat(worker.state()).isEqualTo(SeriputIoWorker.State.RUNNING);
+          }
+
+          // when
+          underTest.close();
+
+          // then
+          for (var worker : workers) {
+            assertThat(worker.state()).isEqualTo(SeriputIoWorker.State.CLOSED);
+            assertThat(worker.workerThread().isAlive()).isFalse();
+            assertThat(worker.selector().isOpen()).isFalse();
+          }
+        }
+      }
+    }
+
+    @Test
+    @SuppressWarnings("null")
+    void should_CloseServerChannelAndSelector() throws Exception {
       // given
       underTest.start();
-      var clients =
-          IntStream.range(0, 3).mapToObj(_ -> SeriputClient.of("localhost", SERVER_PORT)).toList();
-      await().until(() -> clients.stream().allMatch(SeriputClient::tryToConnect));
-      var serverSelector = underTest.selector();
-      await()
-          .untilAsserted(
-              () -> // All connections are established
-              assertThat(
-                          serverSelector.keys().stream()
-                              .filter(k -> k.attachment() instanceof SeriputConnection)
-                              .count())
-                      .isEqualTo(3));
-      var connections =
-          serverSelector.keys().stream()
-              .filter(k -> k.attachment() instanceof SeriputConnection)
-              .map(k -> (SeriputConnection) k.attachment())
-              .toList();
+      var selector = underTest.selector();
+      var channel =
+          selector.keys().stream()
+              .map(SelectionKey::channel)
+              .filter(ServerSocketChannel.class::isInstance)
+              .findFirst()
+              .orElseThrow();
 
       // when
       underTest.close();
 
       // then
-      underTest.awaitShutdown();
-      assertThat(connections.stream().noneMatch(c -> c.workerThread().isAlive())).isTrue();
+      assertThat(channel.isOpen()).isFalse();
+      assertThat(selector.isOpen()).isFalse();
     }
 
     @Test
-    void should_Terminate_EventLoop_On_Close() throws Exception {
+    void should_Terminate_EventLoop() throws Exception {
       // given
       underTest.start();
 
@@ -436,17 +500,27 @@ final class SeriputServerTest {
     }
 
     @Test
-    void should_Close_Be_Idempotent_When_Called_Multiple_Times() throws Exception {
+    void should_Close_Idempotent() throws Exception {
       // given
       underTest.start();
 
       // when
-      underTest.close();
+      assertThatNoException().isThrownBy(() -> underTest.close());
+      assertThatNoException().isThrownBy(() -> underTest.close());
+      underTest.awaitShutdown();
 
       // then
-      underTest.awaitShutdown();
-      assertThatNoException().isThrownBy(() -> underTest.close());
       assertThat(underTest.state()).isEqualTo(SeriputServer.State.CLOSED);
     }
+  }
+
+  @SuppressWarnings("null")
+  private static List<Integer> registeredClientPorts(Selector selector) {
+    return selector.keys().stream()
+        .map(SelectionKey::attachment)
+        .filter(SeriputConnection.class::isInstance)
+        .map(SeriputConnection.class::cast)
+        .map(connection -> connection.client().port())
+        .toList();
   }
 }
