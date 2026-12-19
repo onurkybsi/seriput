@@ -1,3 +1,3 @@
 rootProject.name = "seriput"
 
-include("core", "client", "common", "server", "benchmark")
+include("core", "client", "common", "server", "benchmark", "e2e")
