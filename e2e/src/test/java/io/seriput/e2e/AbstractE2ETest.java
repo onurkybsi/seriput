@@ -26,4 +26,10 @@ abstract class AbstractE2ETest {
       underTest.close();
     }
   }
+
+  static SeriputClient newClient(int poolSize) throws IOException {
+    return SeriputClient.builder(server.getHost(), server.getFirstMappedPort())
+        .poolSize(poolSize)
+        .build();
+  }
 }
