@@ -20,6 +20,10 @@ final class ProtocolFrames {
     return bytes(SERIALIZER.serializePut(key, value));
   }
 
+  static ByteBuffer delete(String key) {
+    return SERIALIZER.serializeDelete(key);
+  }
+
   private static byte[] bytes(ByteBuffer buffer) {
     byte[] bytes = new byte[buffer.remaining()];
     buffer.get(bytes);

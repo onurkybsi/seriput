@@ -28,7 +28,7 @@ final class BenchmarkConsole {
         result.requests(),
         result.elapsedSeconds(),
         result.connections(),
-        result.payloadBytes(),
+        result.valueBytes(),
         result.rps(),
         latency.averageMs(),
         latency.minimumMs(),

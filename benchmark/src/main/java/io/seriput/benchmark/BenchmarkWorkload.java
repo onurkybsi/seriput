@@ -29,7 +29,7 @@ record BenchmarkWorkload(
     }
   }
 
-  byte[] payload() {
+  byte[] valueBytes() {
     return ObjectMapperProvider.getInstance().writeValueAsBytes(value);
   }
 }
