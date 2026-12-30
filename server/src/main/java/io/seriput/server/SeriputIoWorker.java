@@ -8,6 +8,7 @@ import java.nio.channels.SocketChannel;
 import java.time.Duration;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ThreadFactory;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -27,26 +28,27 @@ final class SeriputIoWorker implements AutoCloseable {
   SeriputIoWorker(
       int workerIndex, PooledByteBufferAllocator allocator, RequestHandler requestHandler)
       throws IOException {
+    this(workerIndex, allocator, requestHandler, Thread.ofPlatform().daemon(true).factory());
+  }
+
+  SeriputIoWorker(
+      int workerIndex,
+      PooledByteBufferAllocator allocator,
+      RequestHandler requestHandler,
+      ThreadFactory threadFactory)
+      throws IOException {
     this.allocator = allocator;
     this.name = "seriput-io-worker-" + workerIndex;
     this.requestHandler = requestHandler;
     this.selector = Selector.open();
-    this.workerThread =
-        Thread.ofPlatform().daemon(true).name(this.name).unstarted(this::startEventLoop);
+    this.workerThread = threadFactory.newThread(this::startEventLoop);
+    this.workerThread.setName(this.name);
   }
 
   @Override
   public synchronized void close() {
     switch (this.state) {
-      case READY -> {
-        this.state = State.CLOSING;
-        try {
-          // An unstarted worker cannot clean up through its event loop.
-          closeAll();
-        } finally {
-          this.state = State.CLOSED;
-        }
-      }
+      case READY -> closeBeforeRunning();
       case RUNNING -> {
         this.state = State.CLOSING;
         this.selector.wakeup();
@@ -82,7 +84,16 @@ final class SeriputIoWorker implements AutoCloseable {
       throw new IllegalStateException("I/O worker %s isn't ready to start!".formatted(this.name));
     }
     this.state = State.RUNNING;
-    this.workerThread.start();
+    try {
+      this.workerThread.start();
+    } catch (RuntimeException | Error cause) {
+      try {
+        closeBeforeRunning();
+      } catch (RuntimeException | Error cleanupException) {
+        cause.addSuppressed(cleanupException);
+      }
+      throw cause;
+    }
   }
 
   synchronized void register(SocketChannel connection) {
@@ -176,6 +187,15 @@ final class SeriputIoWorker implements AutoCloseable {
       }
     }
     LOGGER.info("I/O worker {} is stopped!", this.name);
+  }
+
+  private void closeBeforeRunning() {
+    this.state = State.CLOSING;
+    try {
+      closeAll();
+    } finally {
+      this.state = State.CLOSED;
+    }
   }
 
   private void awaitTermination() {

@@ -4,6 +4,7 @@ import static io.seriput.server.fixture.RequestFixtures.testGetRequestPayload;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -71,6 +72,34 @@ final class SeriputIoWorkerTest {
       // then
       assertThat(underTest.state()).isEqualTo(SeriputIoWorker.State.RUNNING);
       assertThat(underTest.workerThread().getState()).isEqualTo(Thread.State.RUNNABLE);
+    }
+
+    @Test
+    void should_CloseWorker_When_WorkerThreadStartFails() throws IOException {
+      // given
+      var expected = new OutOfMemoryError("thread launch");
+      underTest =
+          new SeriputIoWorker(
+              WORKER_INDEX,
+              ALLOCATOR,
+              requestHandler(),
+              task ->
+                  new Thread(task) {
+                    @Override
+                    public void start() {
+                      throw expected;
+                    }
+                  });
+
+      // when
+      var actual = catchThrowable(underTest::start);
+
+      // then
+      assertThat(actual).isSameAs(expected);
+      assertThat(underTest.state()).isEqualTo(SeriputIoWorker.State.CLOSED);
+      assertThat(underTest.selector().isOpen()).isFalse();
+      assertThat(underTest.workerThread().getState()).isEqualTo(Thread.State.NEW);
+      assertThat(catchThrowable(underTest::close)).isNull();
     }
 
     @Test

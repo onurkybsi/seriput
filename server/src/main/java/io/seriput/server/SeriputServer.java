@@ -10,7 +10,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ThreadFactory;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jspecify.annotations.Nullable;
@@ -32,10 +32,9 @@ public final class SeriputServer implements AutoCloseable {
   private final int port;
   private final RequestHandler requestHandler;
   private final Selector selector;
-  private final Thread serverThread =
-      Thread.ofPlatform().daemon(true).name("server").unstarted(this::startEventLoop);
-  private final AtomicReference<State> state = new AtomicReference<>(State.READY);
+  private final Thread serverThread;
   private int nextIoWorker;
+  private volatile State state = State.READY;
 
   // endregion
 
@@ -45,7 +44,8 @@ public final class SeriputServer implements AutoCloseable {
       List<SeriputIoWorker> ioWorkers,
       int port,
       RequestHandler requestHandler,
-      Selector selector) {
+      Selector selector,
+      ThreadFactory threadFactory) {
     this.allocator = allocator;
     this.channel = channel;
     this.ioWorkers = ioWorkers;
@@ -53,6 +53,7 @@ public final class SeriputServer implements AutoCloseable {
     this.port = port;
     this.requestHandler = requestHandler;
     this.selector = selector;
+    this.serverThread = threadFactory.newThread(this::startEventLoop);
   }
 
   public static SeriputServerBuilder builder(int port) {
@@ -60,14 +61,15 @@ public final class SeriputServer implements AutoCloseable {
   }
 
   @Override
-  public void close() throws Exception {
-    if (this.state.compareAndSet(State.READY, State.CLOSED)) {
-      closeResources(); // No connections to close, just close the resources.
+  public synchronized void close() throws Exception {
+    if (this.state == State.READY) {
+      closeBeforeRunning(null);
       return;
     }
-    if (!this.state.compareAndSet(State.RUNNING, State.CLOSING)) {
+    if (this.state != State.RUNNING) {
       return;
     }
+    this.state = State.CLOSING;
     this.selector.wakeup();
     if (!this.serverThread.join(
         Duration.ofSeconds(5))) { // Wait for connections and resources to be closed...
@@ -80,15 +82,23 @@ public final class SeriputServer implements AutoCloseable {
    *
    * @throws IllegalStateException if server state is other than {@code READY}
    */
-  public void start() throws IOException {
-    if (!this.state.compareAndSet(State.READY, State.RUNNING)) {
+  public synchronized void start() throws IOException {
+    if (this.state != State.READY) {
       throw new IllegalStateException("Server isn't ready to start!");
     }
-    this.channel.configureBlocking(false);
-    this.channel.register(this.selector, SelectionKey.OP_ACCEPT);
-    this.channel.bind(new InetSocketAddress(port));
-    this.ioWorkers.forEach(w -> w.start());
-    this.serverThread.start();
+    try {
+      this.channel.configureBlocking(false);
+      this.channel.register(this.selector, SelectionKey.OP_ACCEPT);
+      this.channel.bind(new InetSocketAddress(port));
+      for (var worker : this.ioWorkers) {
+        worker.start();
+      }
+      this.state = State.RUNNING;
+      this.serverThread.start();
+    } catch (IOException | RuntimeException | Error exception) {
+      closeBeforeRunning(exception);
+      throw exception;
+    }
   }
 
   /**
@@ -114,14 +124,14 @@ public final class SeriputServer implements AutoCloseable {
   }
 
   State state() {
-    return this.state.get();
+    return this.state;
   }
 
   // endregion
 
   private void startEventLoop() {
     logger.info("Event loop is being started on {}...", this.port);
-    while (State.RUNNING.equals(this.state.get())) {
+    while (this.state == State.RUNNING) {
       try {
         select();
       } catch (IOException e) {
@@ -131,8 +141,8 @@ public final class SeriputServer implements AutoCloseable {
 
     logger.info("Event loop is being stopped...");
     closeConnections();
-    closeResources();
-    this.state.compareAndSet(State.CLOSING, State.CLOSED);
+    closeResources(null);
+    this.state = State.CLOSED;
     logger.info("Event loop stopped!");
   }
 
@@ -208,6 +218,15 @@ public final class SeriputServer implements AutoCloseable {
     }
   }
 
+  private void closeBeforeRunning(@Nullable Throwable cause) {
+    this.state = State.CLOSING;
+    try {
+      closeResources(cause);
+    } finally {
+      this.state = State.CLOSED;
+    }
+  }
+
   // Closes server thread owned connections.
   // I/O worker owned connections are closed by the I/O workers themselves.
   private void closeConnections() {
@@ -217,17 +236,27 @@ public final class SeriputServer implements AutoCloseable {
     this.connections.clear();
   }
 
-  private void closeResources() {
-    this.ioWorkers.forEach(w -> w.close());
-    try {
-      this.channel.close();
-    } catch (IOException exception) {
-      logger.warn("Exception occurred while closing the server channel!", exception);
+  private void closeResources(@Nullable Throwable cause) {
+    for (var worker : this.ioWorkers) {
+      closeResource(worker, cause);
     }
+    closeResource(this.channel, cause);
+    closeResource(this.selector, cause);
+  }
+
+  private static void closeResource(AutoCloseable resource, @Nullable Throwable cause) {
     try {
-      this.selector.close();
-    } catch (IOException exception) {
-      logger.warn("Exception occurred while closing the server selector!", exception);
+      resource.close();
+    } catch (Exception | Error closeException) {
+      if (cause != null) {
+        if (closeException != cause) {
+          cause.addSuppressed(closeException);
+        }
+      } else if (closeException instanceof Error error) {
+        throw error;
+      } else {
+        logger.warn("Exception occurred while closing {}!", resource, closeException);
+      }
     }
   }
 

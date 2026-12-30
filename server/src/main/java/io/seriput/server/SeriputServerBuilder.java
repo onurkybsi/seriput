@@ -44,7 +44,14 @@ public final class SeriputServerBuilder {
       channel = ServerSocketChannel.open();
       selector = Selector.open();
       ioWorkers = buildIoWorkers(this.ioWorkerCount, allocator, requestHandler);
-      return new SeriputServer(allocator, channel, ioWorkers, this.port, requestHandler, selector);
+      return new SeriputServer(
+          allocator,
+          channel,
+          ioWorkers,
+          this.port,
+          requestHandler,
+          selector,
+          Thread.ofPlatform().daemon(true).name("server").factory());
     } catch (IOException | RuntimeException exception) {
       ioWorkers.forEach(w -> w.close());
       close(selector, exception);

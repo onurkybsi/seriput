@@ -5,6 +5,7 @@ import static java.net.InetAddress.getLoopbackAddress;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -20,6 +21,8 @@ import io.seriput.common.serialization.request.ValueType;
 import io.seriput.server.fixture.SeriputClient;
 import io.seriput.server.serialization.response.ResponseSerializer;
 import java.io.IOException;
+import java.net.BindException;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -27,6 +30,7 @@ import java.nio.channels.ServerSocketChannel;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
@@ -37,6 +41,8 @@ import tools.jackson.databind.node.ObjectNode;
 
 final class SeriputServerTest {
   private static final int SERVER_PORT = 8080;
+  private static final ThreadFactory SERVER_THREAD_FACTORY =
+      Thread.ofPlatform().daemon(true).name("server").factory();
   private static final RequestSerializer<String, ObjectNode> requestSerializer =
       RequestSerializer.build(KeyType.UTF8, ValueType.JSON_UTF8, new HeapByteBufferAllocator());
   private static final ResponseSerializer responseSerializer =
@@ -89,6 +95,63 @@ final class SeriputServerTest {
     }
 
     @Test
+    void should_CloseServer_When_PortIsInUse() throws Exception {
+      // given
+      var allocator = new PooledByteBufferAllocator();
+      try (var occupied = ServerSocketChannel.open().bind(new InetSocketAddress(0));
+          var channel = ServerSocketChannel.open();
+          var selector = Selector.open();
+          var worker = new SeriputIoWorker(0, allocator, requestHandler)) {
+        var workers = List.of(worker);
+        var port = ((InetSocketAddress) occupied.getLocalAddress()).getPort();
+        var underTest =
+            new SeriputServer(
+                allocator, channel, workers, port, requestHandler, selector, SERVER_THREAD_FACTORY);
+
+        // when
+        var actual = catchThrowable(underTest::start);
+
+        // then
+        assertThat(actual).isInstanceOf(BindException.class);
+        assertFailedStartup(underTest, channel, workers);
+      }
+    }
+
+    @Test
+    void should_CloseAllWorkers_When_SecondWorkerFailsToStart() throws Exception {
+      // given
+      var allocator = new PooledByteBufferAllocator();
+      var expected = new IllegalStateException("worker launch");
+      ThreadFactory factory =
+          task ->
+              new Thread(task) {
+                @Override
+                public void start() {
+                  throw expected;
+                }
+              };
+      try (var channel = ServerSocketChannel.open();
+          var selector = Selector.open();
+          var first = new SeriputIoWorker(0, allocator, requestHandler);
+          var second = new SeriputIoWorker(1, allocator, requestHandler, factory);
+          var third = new SeriputIoWorker(2, allocator, requestHandler)) {
+        var workers = List.of(first, second, third);
+        var underTest =
+            new SeriputServer(
+                allocator, channel, workers, 0, requestHandler, selector, SERVER_THREAD_FACTORY);
+
+        // when
+        var actual = catchThrowable(underTest::start);
+
+        // then
+        assertThat(actual).isSameAs(expected);
+        assertFailedStartup(underTest, channel, workers);
+        assertThat(first.workerThread().getState()).isEqualTo(Thread.State.TERMINATED);
+        assertThat(third.workerThread().getState()).isEqualTo(Thread.State.NEW);
+      }
+    }
+
+    @Test
     @SuppressWarnings("java:S1117")
     void should_CloseResources_When_ClosedBeforeStart() throws Exception {
       // given
@@ -98,7 +161,9 @@ final class SeriputServerTest {
           var firstWorker = new SeriputIoWorker(0, allocator, requestHandler);
           var secondWorker = new SeriputIoWorker(1, allocator, requestHandler)) {
         var workers = List.of(firstWorker, secondWorker);
-        var underTest = new SeriputServer(allocator, channel, workers, 0, requestHandler, selector);
+        var underTest =
+            new SeriputServer(
+                allocator, channel, workers, 0, requestHandler, selector, SERVER_THREAD_FACTORY);
 
         // when
         underTest.close();
@@ -136,6 +201,23 @@ final class SeriputServerTest {
       // then
       assertThat(underTest.state()).isEqualTo(SeriputServer.State.CLOSED);
       assertThat(System.currentTimeMillis() - serverStart).isGreaterThanOrEqualTo(250);
+    }
+
+    private static void assertFailedStartup(
+        SeriputServer underTest, ServerSocketChannel channel, List<SeriputIoWorker> workers)
+        throws Exception {
+      assertThat(underTest.state()).isEqualTo(SeriputServer.State.CLOSED);
+      assertThat(channel.isOpen()).isFalse();
+      assertThat(underTest.selector().isOpen()).isFalse();
+      assertThat(underTest.serverThread().getState()).isEqualTo(Thread.State.NEW);
+      for (var worker : workers) {
+        assertThat(worker.state()).isEqualTo(SeriputIoWorker.State.CLOSED);
+        assertThat(worker.selector().isOpen()).isFalse();
+        assertThat(worker.workerThread().isAlive()).isFalse();
+      }
+      underTest.close();
+      underTest.close();
+      assertThat(catchThrowable(underTest::start)).isInstanceOf(IllegalStateException.class);
     }
   }
 
@@ -207,7 +289,8 @@ final class SeriputServerTest {
                   List.of(firstWorker, secondWorker),
                   0,
                   requestHandler,
-                  selector)) {
+                  selector,
+                  SERVER_THREAD_FACTORY)) {
         underTest.start();
         int port = channel.socket().getLocalPort();
 
@@ -447,7 +530,8 @@ final class SeriputServerTest {
           var secondWorker = new SeriputIoWorker(1, allocator, requestHandler)) {
         var workers = List.of(firstWorker, secondWorker);
         try (var underTest =
-            new SeriputServer(allocator, channel, workers, 0, requestHandler, selector)) {
+            new SeriputServer(
+                allocator, channel, workers, 0, requestHandler, selector, SERVER_THREAD_FACTORY)) {
           underTest.start();
           for (var worker : workers) {
             assertThat(worker.state()).isEqualTo(SeriputIoWorker.State.RUNNING);
