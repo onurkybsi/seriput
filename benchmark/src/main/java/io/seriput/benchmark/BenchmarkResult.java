@@ -4,7 +4,7 @@ import org.HdrHistogram.Histogram;
 
 record BenchmarkResult(
     int connections,
-    int responsePayloadBytes,
+    int payloadBytes,
     long requests,
     double elapsedSeconds,
     double rps,

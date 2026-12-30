@@ -16,3 +16,11 @@ tasks.register<JavaExec>("runGetBenchmark") {
     mainClass = "io.seriput.benchmark.SeriputGetBenchmark"
     workingDir = rootProject.projectDir
 }
+
+tasks.register<JavaExec>("runPutBenchmark") {
+    group = "benchmark"
+    description = "Runs the Seriput PUT benchmark."
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass = "io.seriput.benchmark.SeriputPutBenchmark"
+    workingDir = rootProject.projectDir
+}

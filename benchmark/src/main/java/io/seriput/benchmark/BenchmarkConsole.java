@@ -5,12 +5,12 @@ import java.util.Locale;
 final class BenchmarkConsole {
   private BenchmarkConsole() {}
 
-  static String format(BenchmarkResult result) {
+  static String format(String operation, BenchmarkResult result) {
     LatencyStatistics latency = result.statistics();
     return String.format(
         Locale.ROOT,
         """
-        ====== SERIPUT GET ======
+        ====== SERIPUT %s ======
           %d requests completed in %.3f seconds
           %d parallel clients
           %d bytes payload
@@ -24,10 +24,11 @@ final class BenchmarkConsole {
           p99: %.3f
           max: %.3f
         """,
+        operation,
         result.requests(),
         result.elapsedSeconds(),
         result.connections(),
-        result.responsePayloadBytes(),
+        result.payloadBytes(),
         result.rps(),
         latency.averageMs(),
         latency.minimumMs(),

@@ -19,18 +19,46 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.HdrHistogram.Histogram;
 
-final class NioGetBenchmarkRunner {
+final class NioBenchmarkRunner {
   private static final long MAX_TRACKABLE_LATENCY_MICROS = TimeUnit.SECONDS.toMicros(10);
 
-  BenchmarkResult run(BenchmarkWorkload workload) throws Exception {
-    byte[] putRequest = ProtocolFrames.put(workload.key(), "x");
+  private NioBenchmarkRunner() {}
+
+  static BenchmarkResult runGet(BenchmarkWorkload workload) throws IOException {
+    byte[] putRequest = ProtocolFrames.put(workload.key(), workload.value());
     var expectedPutResponse = new ExpectedResponse(OK.status(), VOID.typeId(), new byte[0]);
     seedValue(workload, putRequest, expectedPutResponse);
+    return run(
+        workload,
+        ProtocolFrames.get(workload.key()),
+        responseFrame(JSON_UTF8.typeId(), workload.payload()));
+  }
 
-    byte[] getRequest = ProtocolFrames.get(workload.key());
-    byte[] expectedGetResponsePayload = responseFrame(JSON_UTF8.typeId(), workload.payload());
+  static BenchmarkResult runPut(BenchmarkWorkload workload) throws IOException {
+    return run(
+        workload,
+        ProtocolFrames.put(workload.key(), workload.value()),
+        responseFrame(VOID.typeId(), new byte[0]));
+  }
+
+  private static void seedValue(
+      BenchmarkWorkload workload, byte[] putRequest, ExpectedResponse expected) throws IOException {
+    int timeoutMillis = Math.toIntExact(workload.socketTimeout().toMillis());
+    try (var socket = new Socket()) { // NOSONAR
+      socket.setTcpNoDelay(true);
+      socket.setSoTimeout(timeoutMillis);
+      socket.connect(new InetSocketAddress(workload.host(), workload.port()), timeoutMillis);
+      var output = socket.getOutputStream();
+      output.write(putRequest);
+      output.flush();
+      readAndValidate(socket.getInputStream(), expected);
+    }
+  }
+
+  private static BenchmarkResult run(BenchmarkWorkload workload, byte[] request, byte[] response)
+      throws IOException {
     try (var selector = Selector.open()) {
-      var connections = openConnections(workload, selector, getRequest, expectedGetResponsePayload);
+      var connections = openConnections(workload, selector, request, response);
       try {
         runPhase(selector, connections, null);
         long[] measurements = new long[workload.measuredRequests()];
@@ -45,20 +73,6 @@ final class NioGetBenchmarkRunner {
       } finally {
         closeConnections(connections);
       }
-    }
-  }
-
-  private static void seedValue(
-      BenchmarkWorkload workload, byte[] putRequest, ExpectedResponse expected) throws IOException {
-    int timeoutMillis = Math.toIntExact(workload.socketTimeout().toMillis());
-    try (var socket = new Socket()) { // NOSONAR
-      socket.setTcpNoDelay(true);
-      socket.setSoTimeout(timeoutMillis);
-      socket.connect(new InetSocketAddress(workload.host(), workload.port()), timeoutMillis);
-      var output = socket.getOutputStream();
-      output.write(putRequest);
-      output.flush();
-      readAndValidate(socket.getInputStream(), expected);
     }
   }
 
