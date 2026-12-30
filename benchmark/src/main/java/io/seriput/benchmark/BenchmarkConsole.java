@@ -6,7 +6,7 @@ final class BenchmarkConsole {
   private BenchmarkConsole() {}
 
   static String format(BenchmarkResult result) {
-    LatencyStatistics latency = result.latency();
+    LatencyStatistics latency = result.statistics();
     return String.format(
         Locale.ROOT,
         """
@@ -24,11 +24,11 @@ final class BenchmarkConsole {
           p99: %.3f
           max: %.3f
         """,
-        result.completedRequests(),
+        result.requests(),
         result.elapsedSeconds(),
         result.connections(),
-        result.payloadBytes(),
-        result.throughputRps(),
+        result.responsePayloadBytes(),
+        result.rps(),
         latency.averageMs(),
         latency.minimumMs(),
         latency.p50Ms(),

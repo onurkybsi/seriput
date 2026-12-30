@@ -15,13 +15,13 @@ final class CsvResultWriter {
 
   static void append(Path path, BenchmarkResult result, Clock clock) throws IOException {
     boolean writeHeader = !Files.exists(path) || Files.size(path) == 0;
-    LatencyStatistics latency = result.latency();
+    LatencyStatistics latency = result.statistics();
     String row =
         String.format(
             Locale.ROOT,
             "%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f%n",
             Instant.now(clock),
-            result.throughputRps(),
+            result.rps(),
             latency.averageMs(),
             latency.minimumMs(),
             latency.p50Ms(),
