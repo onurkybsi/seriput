@@ -1,0 +1,43 @@
+name: Release server
+
+on:
+  push:
+    tags:
+      - 'server-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            25
+
+      - name: Check and package server
+        run: |
+          ./gradlew --no-daemon \
+            -Dorg.gradle.java.home="$JAVA_HOME" \
+            -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 \
+            :server:check :server:distZip
+
+      - name: Publish server release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#server-v}"
+          asset="seriput-server-${version}.zip"
+          cp server/build/distributions/server.zip "$asset"
+          gh release create "$GITHUB_REF_NAME" "$asset" \
+            --verify-tag \
+            --title "Seriput Server ${version}" \
+            --notes 'Requires Java 25. Extract the ZIP and run `server/bin/server` or `server/bin/server.bat` on Windows.'
