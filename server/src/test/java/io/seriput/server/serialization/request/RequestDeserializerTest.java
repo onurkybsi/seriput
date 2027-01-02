@@ -42,7 +42,7 @@ final class RequestDeserializerTest {
     @Test
     void should_Return_KeyType_When_KeyTypeIdIsValid() {
       // given
-      byte[] buffer = {KeyType.UTF8.typeId()};
+      byte[] buffer = headersOnlyFrame(0, 0).array();
 
       // when
       KeyType actual = RequestDeserializer.keyType(buffer, 0);
@@ -54,7 +54,7 @@ final class RequestDeserializerTest {
     @Test
     void should_Throw_ProtocolViolationException_When_KeyTypeIdIsUnknown() {
       // given
-      byte[] buffer = {Byte.MAX_VALUE};
+      byte[] buffer = headersOnlyFrame(0, 0).put(1, Byte.MAX_VALUE).array();
 
       // when & then
       assertThatThrownBy(() -> RequestDeserializer.keyType(buffer, 0))
@@ -83,7 +83,7 @@ final class RequestDeserializerTest {
     @Test
     void should_Return_ValueType_When_ValueTypeIdIsValid() {
       // given
-      byte[] buffer = {ValueType.JSON_UTF8.typeId()};
+      byte[] buffer = headersOnlyFrame(0, 0).array();
 
       // when
       ValueType actual = RequestDeserializer.valueType(buffer, 0);
@@ -95,7 +95,7 @@ final class RequestDeserializerTest {
     @Test
     void should_Throw_ProtocolViolationException_When_ValueTypeIdIsUnknown() {
       // given
-      byte[] buffer = {Byte.MAX_VALUE};
+      byte[] buffer = headersOnlyFrame(0, 0).put(2, Byte.MAX_VALUE).array();
 
       // when & then
       assertThatThrownBy(() -> RequestDeserializer.valueType(buffer, 0))
