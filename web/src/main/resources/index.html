@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Seriput</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.55 "Lucida Console", "Courier New", monospace;
+      color: #b9efc6;
+      background: #050805;
+      --green: #70f58a;
+      --border: #2a5636;
+      --muted: #92bc9a;
+    }
+
+    * { box-sizing: border-box; }
+
+    main { max-width: 68rem; margin: clamp(2rem, 8vh, 5rem) auto; padding: 0 1.25rem; }
+    h1 { margin: 0 0 1.5rem; font-size: clamp(2.5rem, 6vw, 4rem); line-height: 1; color: var(--green); }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr);
+      align-items: start;
+      gap: clamp(1.25rem, 4vw, 3rem);
+    }
+
+    .guide { border-top: 1px solid var(--border); padding-top: 1.25rem; }
+    .guide h2 { margin: 0 0 .75rem; font-size: 1.15rem; color: var(--green); }
+    .guide p { margin: 0; color: var(--muted); }
+    .guide p + p { margin-top: 1rem; }
+    .guide dl { margin: 1.5rem 0; }
+    .guide dt { color: var(--green); font-weight: bold; text-transform: uppercase; }
+    .guide dd { margin: .15rem 0 1rem; }
+
+    .guide pre {
+      margin: .5rem 0 0;
+      padding: .65rem .85rem;
+      border-left: 2px solid var(--green);
+      background: #0c170e;
+      overflow: auto;
+      font: inherit;
+      font-size: .9rem;
+    }
+
+    form {
+      display: grid;
+      gap: .65rem;
+      padding: clamp(1rem, 4vw, 2rem);
+      border: 1px solid var(--border);
+      border-top: 2px solid var(--green);
+      background: #0a140c;
+    }
+
+    .field-header { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+    label { font-size: .9rem; font-weight: bold; color: var(--green); }
+    label[for="value"] { margin-top: .5rem; }
+
+    input, textarea {
+      width: 100%;
+      min-width: 0;
+      padding: .7rem .8rem;
+      border: 1px solid var(--border);
+      border-radius: 0;
+      font: inherit;
+      color: inherit;
+      background: #050805;
+      caret-color: var(--green);
+    }
+
+    textarea { min-height: 16rem; resize: vertical; }
+    :focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .4rem; }
+
+    button {
+      min-width: 4rem;
+      padding: .5rem .85rem;
+      border: 1px solid var(--border);
+      border-radius: 0;
+      background: #112416;
+      color: var(--green);
+      font: inherit;
+      font-weight: bold;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+
+    button:hover { background: #1a3821; border-color: var(--green); }
+    button[type="reset"] { background: transparent; color: var(--muted); font-size: .9rem; }
+    button[type="reset"]:hover { color: var(--green); }
+    button[value="PUT"] { background: var(--green); color: #050805; border-color: var(--green); }
+    button[value="PUT"]:hover { background: #a0ffb3; }
+    button[value="DELETE"] { color: #f6a8b7; margin-left: auto; }
+    button:disabled { opacity: .55; cursor: wait; }
+    #status { min-height: 1.5em; margin: .15rem 0 0; font-size: .9rem; color: var(--green); }
+    #status[data-error="true"] { color: #f6a8b7; }
+
+    @media (max-width: 46rem) {
+      .workspace { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Seriput</h1>
+    <div class="workspace">
+      <section class="guide" aria-labelledby="guide-title">
+        <h2 id="guide-title">How to use</h2>
+        <p>Enter a key, then choose an operation.</p>
+        <dl>
+          <dt>Get</dt>
+          <dd>Load the stored value into the JSON editor.</dd>
+          <dt>Put</dt>
+          <dd>Enter valid JSON and save it under the key. This replaces any existing value.</dd>
+          <dt>Delete</dt>
+          <dd>Confirm to remove the entry for that key.</dd>
+        </dl>
+        <p>Use Clear to empty both fields.</p>
+        <p>Example JSON</p>
+        <pre><code>{ "enabled": true }</code></pre>
+      </section>
+      <form id="entry">
+        <div class="field-header">
+          <label for="key">Key</label>
+          <button type="reset">Clear</button>
+        </div>
+        <input id="key" name="key" required autocomplete="off" spellcheck="false">
+        <label for="value">JSON value</label>
+        <textarea id="value" spellcheck="false"></textarea>
+        <div class="actions">
+          <button type="submit" value="GET">Get</button>
+          <button type="submit" value="PUT">Put</button>
+          <button type="submit" value="DELETE">Delete</button>
+        </div>
+        <p id="status" role="status"></p>
+      </form>
+    </div>
+  </main>
+  <script>
+    const form = document.querySelector('#entry');
+    const key = document.querySelector('#key');
+    const value = document.querySelector('#value');
+    const status = document.querySelector('#status');
+    const buttons = form.querySelectorAll('button');
+    const messages = { GET: 'Value loaded.', PUT: 'Value saved.', DELETE: 'Entry deleted.' };
+
+    function showStatus(message, error = false) {
+      status.textContent = message;
+      status.dataset.error = String(error);
+    }
+
+    form.addEventListener('reset', () => {
+      showStatus('Fields cleared.');
+      key.focus();
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const method = event.submitter?.value ?? 'GET';
+      const entryKey = key.value;
+      const options = { method };
+
+      if (method === 'PUT') {
+        try {
+          JSON.parse(value.value);
+        } catch {
+          showStatus('Enter a valid JSON value.', true);
+          value.focus();
+          return;
+        }
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = value.value;
+      }
+
+      if (method === 'DELETE' && !confirm(`Delete “${entryKey}”?`)) return;
+
+      buttons.forEach(button => button.disabled = true);
+      key.readOnly = value.readOnly = true;
+      showStatus('Working…');
+      try {
+        const response = await fetch(`/api/entry?key=${encodeURIComponent(entryKey)}`, options);
+        if (!response.ok) {
+          showStatus(await response.text() || `Request failed (${response.status}).`, true);
+          return;
+        }
+        if (method === 'GET') value.value = await response.text();
+        if (method === 'DELETE') value.value = '';
+        showStatus(messages[method]);
+      } catch {
+        showStatus('Could not reach Seriput Web.', true);
+      } finally {
+        buttons.forEach(button => button.disabled = false);
+        key.readOnly = value.readOnly = false;
+      }
+    });
+  </script>
+</body>
+</html>
